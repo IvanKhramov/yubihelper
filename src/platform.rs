@@ -50,3 +50,24 @@ pub fn default_dialog_command() -> Vec<String> {
     ];
     command
 }
+
+/// Keeps the memory of this process, which may hold the PIN, away from core
+/// files and from other processes of the same user.
+pub fn protect_memory() -> std::io::Result<()> {
+    let no_core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the pointer is to a valid `rlimit` that outlives the call.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // A process that is not dumpable cannot be attached to with ptrace and
+    // its /proc/<pid>/mem is closed to its own user.
+    #[cfg(target_os = "linux")]
+    // SAFETY: PR_SET_DUMPABLE takes an integer and touches no memory.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}

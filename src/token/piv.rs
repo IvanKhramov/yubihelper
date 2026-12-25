@@ -1,7 +1,8 @@
 //! The PIV applet of a YubiKey as a [`Token`].
 //!
-//! The device is opened for every operation and released with a card reset,
-//! so a verified PIN never lingers for other programs to use.
+//! The device is opened for every operation. The PIN check and the signature
+//! are one PC/SC transaction that ends with a card reset, so a verified PIN is
+//! never there for other programs to use.
 
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
@@ -12,6 +13,7 @@ use yubikey::piv::{self, AlgorithmId, RetiredSlotId, SlotId};
 use yubikey::reader::Context;
 use yubikey::{PinPolicy, Serial, TouchPolicy as PivTouchPolicy, YubiKey};
 
+use super::card::{self, CardError};
 use super::encoding::{self, rsa_modulus_len};
 use super::{KeyInfo, Stage, Token, TokenError, TouchPolicy};
 use crate::pin::{self, PinCache};
@@ -126,61 +128,6 @@ impl PivToken {
         release(yubikey, false);
         Ok(keys)
     }
-
-    fn verify_pin(
-        &self,
-        yubikey: &mut YubiKey,
-        key: &SlotKey,
-        proceed: &mut dyn FnMut(Stage) -> bool,
-    ) -> Result<(), TokenError> {
-        let description = format!(
-            "Введите PIN для ключа {} (YubiKey #{}).",
-            key.comment,
-            yubikey.serial()
-        );
-        let device = yubikey.serial().0;
-        let mut error: Option<String> = None;
-        for _ in 0..MAX_PIN_PROMPTS {
-            let (pin, cached) = match self.pins.get(device) {
-                Some(pin) => (pin, true),
-                None => (pin::ask(&description, error.as_deref())?, false),
-            };
-            // The prompt may have been open for a while; a PIN typed for a
-            // request that is gone is not sent anywhere.
-            if !proceed(Stage::Pin) {
-                return Err(TokenError::Abandoned);
-            }
-            match yubikey.verify_pin(pin.as_bytes()) {
-                Ok(()) => {
-                    // Only a typed PIN starts the clock, so that the time to
-                    // live counts from when the user entered it.
-                    if !cached {
-                        self.pins.store(device, &pin);
-                    }
-                    return Ok(());
-                }
-                Err(yubikey::Error::WrongPin { tries }) => {
-                    // A rejected PIN is never sent again by itself: every
-                    // further attempt is typed by the user.
-                    self.pins.clear();
-                    if tries == 0 {
-                        return Err(TokenError::Device("the PIN is blocked".into()));
-                    }
-                    log::warn!(
-                        "wrong PIN ({}), {tries} tries left",
-                        if cached { "remembered" } else { "entered" }
-                    );
-                    error = Some(format!("Неверный PIN, осталось попыток: {tries}"));
-                }
-                Err(yubikey::Error::PinLocked) => {
-                    self.pins.clear();
-                    return Err(TokenError::Device("the PIN is blocked".into()));
-                }
-                Err(e) => return Err(device_error("PIN verification", e)),
-            }
-        }
-        Err(TokenError::Device("too many wrong PIN entries".into()))
-    }
 }
 
 impl Token for PivToken {
@@ -224,34 +171,7 @@ impl Token for PivToken {
         proceed: &mut dyn FnMut(Stage) -> bool,
     ) -> Result<Signature, TokenError> {
         let _device = self.device.lock().unwrap_or_else(|e| e.into_inner());
-        let mut yubikey = self.open()?;
-        let mut pin_was_verified = false;
-        let result = (|| {
-            let slot_key = self
-                .refresh(&mut yubikey)
-                .into_iter()
-                .find(|k| &k.key == key)
-                .ok_or(TokenError::UnknownKey)?;
-            let input = encoding::sign_input(key, data, flags)?;
-            if slot_key.pin_policy != Some(PinPolicy::Never) {
-                // Set before the attempt: a failed one may still follow a successful one.
-                pin_was_verified = true;
-                self.verify_pin(&mut yubikey, &slot_key, proceed)?;
-            }
-            if !proceed(Stage::Touch) {
-                return Err(TokenError::Abandoned);
-            }
-            let raw = piv::sign_data(&mut yubikey, &input, slot_key.algorithm, slot_key.slot)
-                .map_err(|e| match e {
-                    // The applet answers "security status not satisfied" both
-                    // when nobody touched the key and when the PIN check was
-                    // lost; the PIN was verified a moment ago, so it is the touch.
-                    yubikey::Error::AuthenticationError => TokenError::NotTouched,
-                    e => device_error("signing", e),
-                })?;
-            encoding::ssh_signature(key, flags, &raw)
-        })();
-        release(yubikey, pin_was_verified);
+        let result = self.sign_locked(key, data, flags, proceed);
         if matches!(result, Err(TokenError::Device(_) | TokenError::UnknownKey)) {
             // The slots may have changed under us (a key regenerated with
             // another tool): read them again next time.
@@ -267,6 +187,86 @@ impl Token for PivToken {
 }
 
 impl PivToken {
+    fn sign_locked(
+        &self,
+        key: &KeyData,
+        data: &[u8],
+        flags: u32,
+        proceed: &mut dyn FnMut(Stage) -> bool,
+    ) -> Result<Signature, TokenError> {
+        // The slots are read through the device library; the PIN and the
+        // signature go through `card`, which keeps them in one transaction.
+        let mut yubikey = self.open()?;
+        let keys = self.refresh(&mut yubikey);
+        let reader = yubikey.name().to_owned();
+        let device = yubikey.serial().0;
+        release(yubikey, false);
+
+        let slot_key = keys
+            .into_iter()
+            .find(|k| &k.key == key)
+            .ok_or(TokenError::UnknownKey)?;
+        let input = encoding::sign_input(key, data, flags)?;
+        let needs_pin = slot_key.pin_policy != Some(PinPolicy::Never);
+        let description = format!(
+            "Введите PIN для ключа {} (YubiKey #{device}).",
+            slot_key.comment
+        );
+        let mut error: Option<String> = None;
+        for _ in 0..MAX_PIN_PROMPTS {
+            let pin = match needs_pin {
+                true => Some(match self.pins.get(device) {
+                    Some(pin) => (pin, true),
+                    None => (pin::ask(&description, error.as_deref())?, false),
+                }),
+                false => None,
+            };
+            // The prompt may have been open for a while; a PIN typed for a
+            // request that is gone is not sent anywhere.
+            if pin.is_some() && !proceed(Stage::Pin) {
+                return Err(TokenError::Abandoned);
+            }
+            let outcome = card::sign_on_reader(
+                &reader,
+                &card::Request {
+                    serial: device,
+                    pin: pin.as_ref().map(|(pin, _)| pin.as_bytes()),
+                    algorithm: slot_key.algorithm.into(),
+                    slot: slot_key.slot.into(),
+                    input: &input,
+                },
+                &mut || proceed(Stage::Touch),
+            );
+            let cached = pin.as_ref().is_some_and(|(_, cached)| *cached);
+            if let (true, Some((pin, false))) = (outcome.pin_accepted, &pin) {
+                // Only a typed PIN starts the clock, so that the time to
+                // live counts from when the user entered it.
+                self.pins.store(device, pin);
+            }
+            match outcome.result {
+                Ok(raw) => return encoding::ssh_signature(key, flags, &raw),
+                Err(CardError::WrongPin { tries }) => {
+                    // A rejected PIN is never sent again by itself: every
+                    // further attempt is typed by the user.
+                    self.pins.clear();
+                    log::warn!(
+                        "wrong PIN ({}), {tries} tries left",
+                        if cached { "remembered" } else { "entered" }
+                    );
+                    error = Some(format!("Неверный PIN, осталось попыток: {tries}"));
+                }
+                Err(CardError::PinBlocked) => {
+                    self.pins.clear();
+                    return Err(TokenError::Device("the PIN is blocked".into()));
+                }
+                Err(CardError::NotTouched) => return Err(TokenError::NotTouched),
+                Err(CardError::Abandoned) => return Err(TokenError::Abandoned),
+                Err(e) => return Err(TokenError::Device(format!("signing: {e}"))),
+            }
+        }
+        Err(TokenError::Device("too many wrong PIN entries".into()))
+    }
+
     fn read_keys(&self) -> Vec<SlotKey> {
         match self.open() {
             Ok(mut yubikey) => {

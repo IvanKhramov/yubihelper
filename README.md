@@ -36,8 +36,14 @@ in askpass and then a touch, twice for a login through a jump host.
 - Through a forwarded agent the host in the middle relays the requests. The
   dialog says so, and names the destination only when the signed data itself
   carries the host key; what the relaying host merely claims is not shown.
-- The device is opened for each operation. After a signature the card is reset,
-  so the verified PIN does not stay behind for other programs.
+- The device is opened for each operation. The PIN check and the signature are
+  one PC/SC transaction that ends with a card reset: no other program can use
+  the key between the two, and the verified PIN does not stay behind. The PIN
+  is only sent to the device whose serial number it was entered for.
+- The PIN stays in the agent's memory for `pin_cache_ttl` and is wiped
+  afterwards. The process allows no core files and, on Linux, cannot be traced
+  or have its memory read by other processes of the same user. Its memory is
+  not locked against swapping.
 - A request ends in one of three ways: the key is touched, the dialog is
   dismissed, or the client goes away (Ctrl-C in `ssh`). In the last two cases
   the client is refused at once.
@@ -138,9 +144,8 @@ are harmless and stay in `probe` for checking another key or firmware.
   supported by the `yubikey` crate this is built on.
 - RSA signatures are `rsa-sha2-256` and `rsa-sha2-512` only, no SHA-1.
 - SSH user certificates are not offered.
-- The PIN check and the signature are two separate PC/SC transactions. Another
-  program talking to the key in between makes the signature fail with "the
-  key refused to sign".
+- YubiKey 5 or newer: the serial number is read with a command older
+  firmware does not have.
 - Linux is what it is tested on. The macOS defaults (`osascript` dialog, socket
   under `~/.yubikey-helper`) are in `src/platform.rs` and have never been run.
 
@@ -152,5 +157,7 @@ cargo test
 
 `tests/agent.rs` runs the agent with a software token and a script in place of
 the dialog against the real `ssh`, `ssh-add`, `ssh-keygen` and a throwaway
-`sshd`. Nothing in the test suite touches a YubiKey: the PIV code and `probe`
-are only exercised by hand.
+`sshd`. `tests/process.rs` starts the real binary and checks what the kernel
+lets its parent do to it. The commands sent to the card are checked byte by
+byte against a scripted card in `src/token/card.rs`. Nothing in the test suite
+touches a YubiKey: the PC/SC connection and `probe` are only exercised by hand.

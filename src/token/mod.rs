@@ -3,6 +3,7 @@
 //! The agent talks to a [`Token`]; the real one is [`piv::PivToken`], tests
 //! plug in a software implementation.
 
+pub mod card;
 pub mod encoding;
 pub mod piv;
 

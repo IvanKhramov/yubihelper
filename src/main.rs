@@ -10,6 +10,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use yubikey_helper::agent::{self, Agent, Settings};
 use yubikey_helper::config::Config;
 use yubikey_helper::pin::PinCache;
+use yubikey_helper::platform;
 use yubikey_helper::probe;
 use yubikey_helper::prompt::Dialog;
 use yubikey_helper::token::piv::{PivToken, slot_name};
@@ -51,6 +52,7 @@ fn main() -> anyhow::Result<()> {
         .parse_default_env()
         .init();
     let cli = Cli::parse();
+    platform::protect_memory().context("protecting the process memory")?;
     let config = Config::load(cli.config.as_deref())?;
     match cli.command {
         Command::Agent { socket } => run_agent(&config, socket),
