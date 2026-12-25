@@ -1,0 +1,38 @@
+[package]
+name = "yubikey-helper"
+version = "0.1.0"
+edition = "2024"
+description = "SSH agent for YubiKey PIV keys with a touch prompt that shows who is asking"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
+futures-util = { version = "0.3", features = ["sink"] }
+hmac = "0.12"
+log = "0.4"
+pcsc = "2"
+pinentry = "0.8"
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+sha1 = "0.10"
+sha2 = "0.10"
+signature = "2"
+ssh-agent-lib = { version = "0.6", default-features = false }
+ssh-key = { version = "0.6", features = ["std", "crypto"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "process", "macros", "sync", "time", "signal", "io-util"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+toml = "0.9"
+yubikey = "0.8"
+zeroize = "1"
+
+[dev-dependencies]
+p256 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
+rand = "0.8"
+rsa = { version = "0.9", features = ["hazmat"] }
+tempfile = "3"

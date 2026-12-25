@@ -1,0 +1,542 @@
+//! The SSH agent protocol server.
+//!
+//! One connection is one client process. A signature request reserves the
+//! token, shows the touch dialog and then waits for whichever comes first:
+//! the signature, the user dismissing the dialog, or the client hanging up.
+
+use std::collections::VecDeque;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use ssh_agent_lib::proto::{Extension, Identity, PublicCredential, Request, Response, SignRequest};
+use ssh_agent_lib::ssh_encoding::{Decode, Encode};
+use ssh_key::{HashAlg, Signature};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::Child;
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::spawn_blocking;
+use tokio_util::codec::{Framed, LengthDelimitedCodec};
+use tokio_util::sync::CancellationToken;
+
+use crate::hosts::{ClientTarget, HostKeys, HostMatch};
+use crate::peer::{self, Process};
+use crate::prompt::{self, Details, Dialog, Host, Target};
+use crate::request::{self, Bind, HostIdentity, HostKey, Purpose};
+use crate::token::{KeyInfo, Stage, Token, TokenError, TouchPolicy};
+
+/// Upper bound for one protocol message, the same as in OpenSSH.
+const MAX_MESSAGE_LEN: usize = 256 * 1024;
+
+/// A dialog that exits with an error this soon most likely never got on screen.
+const DIALOG_STARTUP: Duration = Duration::from_millis(300);
+
+/// How many times the dialog is started for one request before giving up on it.
+const DIALOG_ATTEMPTS: u32 = 2;
+
+/// Sessions one connection may announce, the same as in OpenSSH.
+const MAX_BINDS: usize = 16;
+
+const SESSION_BIND: &str = "session-bind@openssh.com";
+
+/// Touch timeout of a YubiKey as documented by Yubico.
+const DEFAULT_TOUCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A refusal that comes sooner than this is not a touch timeout.
+const SHORTEST_TOUCH_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub struct Settings {
+    /// `None` disables the dialog.
+    pub dialog: Option<Dialog>,
+    /// How long a signature with an unknown touch policy may take before the
+    /// dialog is shown.
+    pub touch_delay: Duration,
+    pub known_hosts: Vec<PathBuf>,
+    pub resolve_with_ssh: bool,
+}
+
+pub struct Agent {
+    token: Arc<dyn Token>,
+    settings: Settings,
+    /// Serialises signatures: there is one device and one dialog at a time.
+    device: Arc<Mutex<()>>,
+    /// How long the key waits for a touch, in milliseconds. The key does not
+    /// tell; this starts as the documented value and is replaced by what is
+    /// observed when a request runs into the timeout.
+    touch_timeout_ms: Arc<AtomicU64>,
+}
+
+/// State of one client connection.
+struct Session {
+    peer_pid: Option<u32>,
+    /// Sessions the client announced with `session-bind@openssh.com`, verified.
+    binds: Vec<Bind>,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Refusal {
+    #[error("certificates are not supported")]
+    Certificate,
+    #[error("cancelled: {0}")]
+    Cancelled(&'static str),
+    #[error(transparent)]
+    Token(#[from] TokenError),
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl Agent {
+    pub fn new(token: Arc<dyn Token>, settings: Settings) -> Arc<Self> {
+        Arc::new(Self {
+            token,
+            settings,
+            device: Arc::new(Mutex::new(())),
+            touch_timeout_ms: Arc::new(AtomicU64::new(DEFAULT_TOUCH_TIMEOUT.as_millis() as u64)),
+        })
+    }
+
+    /// Accepts connections until the listener fails for good.
+    pub async fn serve(self: Arc<Self>, listener: UnixListener) -> io::Result<()> {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let agent = self.clone();
+                    tokio::spawn(async move { agent.connection(stream).await });
+                }
+                Err(e) => {
+                    // Typically a file descriptor shortage; it passes.
+                    log::error!("accepting a connection: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    }
+
+    async fn connection(self: Arc<Self>, stream: UnixStream) {
+        let peer_pid = stream
+            .peer_cred()
+            .ok()
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| u32::try_from(pid).ok());
+        let mut session = Session {
+            peer_pid,
+            binds: Vec::new(),
+        };
+        let mut codec = LengthDelimitedCodec::new();
+        codec.set_max_frame_length(MAX_MESSAGE_LEN);
+        let mut frames = Framed::new(stream, codec);
+        // Messages that arrived while a signature was pending.
+        let mut backlog = VecDeque::new();
+        let mut hung_up = false;
+
+        loop {
+            let frame = match backlog.pop_front() {
+                Some(frame) => frame,
+                None => match frames.next().await {
+                    Some(Ok(frame)) => frame,
+                    _ => return,
+                },
+            };
+            let response = match Request::decode(&mut &frame[..]) {
+                Ok(Request::SignRequest(request)) => {
+                    let cancel = CancellationToken::new();
+                    let work = self.sign(&session, request, cancel.clone());
+                    tokio::pin!(work);
+                    let mut watching = backlog.is_empty();
+                    loop {
+                        tokio::select! {
+                            response = &mut work => break response,
+                            next = frames.next(), if watching => {
+                                watching = false;
+                                match next {
+                                    Some(Ok(frame)) => backlog.push_back(frame),
+                                    _ => {
+                                        hung_up = true;
+                                        cancel.cancel();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(request) => self.handle(&mut session, request).await,
+                Err(e) => {
+                    log::debug!("undecodable request: {e}");
+                    Response::Failure
+                }
+            };
+            if hung_up {
+                return;
+            }
+            let mut out = Vec::new();
+            if let Err(e) = response.encode(&mut out) {
+                log::error!("encoding a response: {e}");
+                return;
+            }
+            if frames.send(Bytes::from(out)).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn handle(&self, session: &mut Session, request: Request) -> Response {
+        match request {
+            Request::RequestIdentities => match self.keys().await {
+                Ok(keys) => Response::IdentitiesAnswer(
+                    keys.into_iter()
+                        .map(|k| Identity {
+                            credential: PublicCredential::Key(k.key),
+                            comment: k.comment,
+                        })
+                        .collect(),
+                ),
+                Err(e) => {
+                    log::warn!("listing keys: {e}");
+                    Response::Failure
+                }
+            },
+            Request::Extension(extension) => bind_session(session, &extension),
+            // `ssh-add -D`: the keys live on the device, what can be dropped is the PIN.
+            Request::RemoveAllIdentities => {
+                self.token.forget();
+                log::info!("cached PIN dropped on client request");
+                Response::Success
+            }
+            _ => Response::Failure,
+        }
+    }
+
+    async fn keys(&self) -> Result<Vec<KeyInfo>, Refusal> {
+        let token = self.token.clone();
+        spawn_blocking(move || token.keys())
+            .await
+            .map_err(|e| Refusal::Internal(e.to_string()))?
+            .map_err(Refusal::Token)
+    }
+
+    async fn sign(
+        &self,
+        session: &Session,
+        request: SignRequest,
+        cancel: CancellationToken,
+    ) -> Response {
+        match self.try_sign(session, request, cancel).await {
+            Ok(signature) => Response::SignResponse(signature),
+            Err(e) => {
+                log::warn!("signature refused: {e}");
+                Response::Failure
+            }
+        }
+    }
+
+    async fn try_sign(
+        &self,
+        session: &Session,
+        request: SignRequest,
+        cancel: CancellationToken,
+    ) -> Result<Signature, Refusal> {
+        let PublicCredential::Key(key) = request.credential else {
+            return Err(Refusal::Certificate);
+        };
+        let info = self
+            .keys()
+            .await?
+            .into_iter()
+            .find(|k| k.key == key)
+            .ok_or(TokenError::UnknownKey)?;
+        let details = self.describe(session, &info, &request.data).await;
+        let text = prompt::render(&details);
+        log::info!("signature requested\n{}", text.body);
+
+        let reservation = tokio::select! {
+            guard = self.device.clone().lock_owned() => guard,
+            _ = cancel.cancelled() => return Err(Refusal::Cancelled("the client went away")),
+        };
+
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let (touch_tx, mut touch_rx) = mpsc::unbounded_channel();
+        let mut job = {
+            let token = self.token.clone();
+            let abandoned = abandoned.clone();
+            spawn_blocking(move || {
+                token.sign(&key, &request.data, request.flags, &mut |stage| {
+                    let proceed = !abandoned.load(Ordering::SeqCst);
+                    if proceed && stage == Stage::Touch {
+                        let _ = touch_tx.send(());
+                    }
+                    proceed
+                })
+            })
+        };
+
+        let mut waiting_for_touch = false;
+        let mut touch_started: Option<Instant> = None;
+        let mut show_at: Option<tokio::time::Instant> = None;
+        let mut dialog: Option<(Child, Instant)> = None;
+        let mut dialog_attempts = 0;
+        let reason = loop {
+            tokio::select! {
+                result = &mut job => {
+                    close(&mut dialog).await;
+                    let result = result.map_err(|e| Refusal::Internal(e.to_string()))?;
+                    note_touch_timeout(&self.touch_timeout_ms, touch_started, &result);
+                    return result.map_err(Refusal::Token);
+                }
+                Some(()) = touch_rx.recv(), if !waiting_for_touch => {
+                    waiting_for_touch = true;
+                    touch_started = Some(Instant::now());
+                    let now = tokio::time::Instant::now();
+                    show_at = match info.touch {
+                        TouchPolicy::Never => None,
+                        TouchPolicy::Always => Some(now),
+                        TouchPolicy::Unknown => Some(now + self.settings.touch_delay),
+                    };
+                }
+                _ = sleep_until(show_at), if show_at.is_some() => {
+                    show_at = None;
+                    dialog_attempts += 1;
+                    if let Some(command) = &self.settings.dialog {
+                        match command.spawn(&text) {
+                            Ok(child) => dialog = Some((child, Instant::now())),
+                            Err(e) => log::warn!("touch dialog did not start, continuing without it: {e}"),
+                        }
+                    }
+                }
+                status = wait(&mut dialog), if dialog.is_some() => {
+                    let shown_for = dialog.take().map(|(_, since)| since.elapsed());
+                    match status {
+                        Ok(status) if status.success() || shown_for >= Some(DIALOG_STARTUP) => {
+                            break "dismissed in the dialog";
+                        }
+                        // Either the dialog could not start, or a stray key press
+                        // closed it the moment it appeared. One more try tells
+                        // the two apart; the touch is what guards the key anyway.
+                        Ok(status) if dialog_attempts < DIALOG_ATTEMPTS => {
+                            log::warn!("touch dialog exited at once ({status}), showing it again");
+                            show_at = Some(tokio::time::Instant::now());
+                        }
+                        Ok(status) => log::warn!(
+                            "touch dialog failed at startup ({status}), continuing without it"
+                        ),
+                        Err(e) => log::warn!("touch dialog was lost, continuing without it: {e}"),
+                    }
+                }
+                _ = cancel.cancelled() => break "the client went away",
+            }
+        };
+
+        abandoned.store(true, Ordering::SeqCst);
+        close(&mut dialog).await;
+        let touch_timeout_ms = self.touch_timeout_ms.clone();
+        tokio::spawn(async move {
+            // Nothing can interrupt a key that is waiting for a touch (see
+            // "Cancelling a touch wait" in README.md). The device stays
+            // reserved until the abandoned operation returns on its own,
+            // and whatever it returns goes nowhere.
+            if let Ok(result) = job.await {
+                note_touch_timeout(&touch_timeout_ms, touch_started, &result);
+                if result.is_ok() {
+                    log::warn!(
+                        "the key was touched after the request was cancelled; the signature was discarded"
+                    );
+                }
+            }
+            drop(reservation);
+        });
+        Err(Refusal::Cancelled(reason))
+    }
+
+    async fn describe(&self, session: &Session, key: &KeyInfo, data: &[u8]) -> Details {
+        let chain = match session.peer_pid {
+            Some(pid) => spawn_blocking(move || peer::process_chain(pid))
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let target = match request::purpose(data) {
+            Purpose::UserAuth {
+                user,
+                session_id,
+                host_key,
+            } => {
+                let host_is_signed = host_key.is_some();
+                Target::Login {
+                    user,
+                    host: self.host(session, &session_id, host_key, &chain).await,
+                    host_is_signed,
+                }
+            }
+            Purpose::SshSig { namespace } => Target::Signature { namespace },
+            Purpose::Unknown => Target::Other { len: data.len() },
+        };
+        Details {
+            key: key.comment.clone(),
+            key_fingerprint: key.key.fingerprint(HashAlg::Sha256).to_string(),
+            chain,
+            target,
+            forwarded: session.is_forwarded(),
+            touch_timeout: Duration::from_millis(self.touch_timeout_ms.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// Works out which server a login request is for.
+    ///
+    /// Two sources name the server: the signed data, when the client used
+    /// the host-bound method, and the session the client announced last.
+    /// Only the first is covered by the signature. An announcement alone is
+    /// accepted for a direct connection; through a forwarded agent it proves
+    /// nothing, because the host in the middle can announce a session of its
+    /// own choosing under its own key.
+    async fn host(
+        &self,
+        session: &Session,
+        session_id: &[u8],
+        signed: Option<HostKey>,
+        chain: &[Process],
+    ) -> Host {
+        let host_key = match (session.binds.last(), signed) {
+            (Some(bind), _) if bind.session_id != session_id => return Host::Mismatch,
+            (Some(bind), Some(signed)) if bind.host != signed => return Host::Mismatch,
+            (Some(_), None) if session.is_forwarded() => return Host::Mismatch,
+            (Some(bind), None) => bind.host.clone(),
+            (_, Some(signed)) => signed,
+            (None, None) => return Host::Unbound,
+        };
+
+        let files = self.settings.known_hosts.clone();
+        let known = spawn_blocking(move || HostKeys::load(&files))
+            .await
+            .unwrap_or_else(|_| HostKeys::load(&[]));
+        let key = match &host_key.identity {
+            HostIdentity::Key(key) => key,
+            HostIdentity::Certificate(certificate) => {
+                let authority = certificate
+                    .authority
+                    .fingerprint(HashAlg::Sha256)
+                    .to_string();
+                return if known.is_authority(&certificate.authority) && certificate.is_valid() {
+                    Host::Certified {
+                        principals: certificate.principals.clone(),
+                        authority,
+                    }
+                } else {
+                    Host::BadCertificate { authority }
+                };
+            }
+        };
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+
+        let target = chain
+            .first()
+            .map(|client| ClientTarget::from_cmdline(&client.cmdline))
+            .unwrap_or_default();
+        let mut candidates = target.candidates();
+        let mut found = known.lookup(key, &candidates);
+        if found == HostMatch::KnownHashed && self.settings.resolve_with_ssh {
+            candidates.extend(target.resolved_candidates().await);
+            found = known.lookup(key, &candidates);
+        }
+        match found {
+            HostMatch::Named(names) => Host::Named { names, fingerprint },
+            HostMatch::KnownHashed => Host::KnownHashed { fingerprint },
+            HostMatch::Unknown => Host::NotKnown { fingerprint },
+        }
+    }
+}
+
+impl Session {
+    /// The connection is a forwarded agent channel: some other host relays
+    /// the requests, and what it says about them is not to be trusted.
+    fn is_forwarded(&self) -> bool {
+        self.binds.len() > 1 || self.binds.iter().any(|bind| bind.is_forwarding)
+    }
+}
+
+/// Records a session the client announced, after checking the server's signature.
+fn bind_session(session: &mut Session, extension: &Extension) -> Response {
+    if extension.name != SESSION_BIND {
+        return Response::Failure;
+    }
+    // As in OpenSSH: a connection used for authentication is not rebound,
+    // only a forwarding hop may be followed by another session.
+    if session.binds.last().is_some_and(|bind| !bind.is_forwarding) {
+        log::warn!("session-bind on a connection already bound for authentication");
+        return Response::Failure;
+    }
+    if session.binds.len() >= MAX_BINDS {
+        log::warn!("too many session-bind requests on one connection");
+        return Response::Failure;
+    }
+    match Bind::decode(extension.details.as_ref()) {
+        Ok(bind) => {
+            session.binds.push(bind);
+            Response::Success
+        }
+        Err(e) => {
+            log::warn!("session-bind refused: {e}");
+            Response::Failure
+        }
+    }
+}
+
+/// Learns the key's touch timeout from a request that ran into it.
+fn note_touch_timeout(
+    known_ms: &AtomicU64,
+    touch_started: Option<Instant>,
+    result: &Result<Signature, TokenError>,
+) {
+    let (Some(started), Err(TokenError::NotTouched)) = (touch_started, result) else {
+        return;
+    };
+    let waited = started.elapsed();
+    if waited >= SHORTEST_TOUCH_TIMEOUT {
+        known_ms.store(waited.as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+async fn sleep_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait(dialog: &mut Option<(Child, Instant)>) -> io::Result<std::process::ExitStatus> {
+    match dialog {
+        Some((child, _)) => child.wait().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn close(dialog: &mut Option<(Child, Instant)>) {
+    if let Some((mut child, _)) = dialog.take() {
+        let _ = child.kill().await;
+    }
+}
+
+/// Creates the agent socket, readable and writable by the owner only.
+pub fn bind(path: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.exists()) {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    if path.exists() {
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("another agent is listening on {}", path.display()),
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}

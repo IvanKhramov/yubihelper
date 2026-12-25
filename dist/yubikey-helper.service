@@ -1,0 +1,12 @@
+[Unit]
+Description=SSH agent for YubiKey PIV keys with a touch prompt
+# The touch dialog and the PIN prompt need the graphical session.
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.cargo/bin/yubikey-helper agent
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

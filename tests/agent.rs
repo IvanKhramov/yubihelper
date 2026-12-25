@@ -1,0 +1,1104 @@
+//! The agent against real OpenSSH clients, with a software token instead of
+//! the YubiKey and a script instead of the dialog.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use signature::Signer;
+use ssh_key::public::KeyData;
+use ssh_key::{PrivateKey, Signature};
+use tempfile::TempDir;
+use tokio::process::Command;
+use yubikey_helper::agent::{self, Agent, Settings};
+use yubikey_helper::prompt::Dialog;
+use yubikey_helper::token::{KeyInfo, Stage, Token, TokenError, TouchPolicy};
+
+const KEY_COMMENT: &str = "software test key";
+
+/// Signs in software after a pause that stands in for the touch wait.
+struct SoftToken {
+    key: PrivateKey,
+    touch: TouchPolicy,
+    /// Stands in for the time the PIN prompt stays open; zero means no prompt.
+    pin_wait: Duration,
+    touch_wait: Duration,
+    /// Nobody touches the key: the wait ends in a refusal.
+    never_touched: AtomicBool,
+    busy: AtomicBool,
+    overlaps: AtomicUsize,
+    signatures: AtomicUsize,
+}
+
+impl Token for SoftToken {
+    fn keys(&self) -> Result<Vec<KeyInfo>, TokenError> {
+        Ok(vec![KeyInfo {
+            key: self.key.public_key().key_data().clone(),
+            comment: KEY_COMMENT.to_string(),
+            touch: self.touch,
+        }])
+    }
+
+    fn sign(
+        &self,
+        key: &KeyData,
+        data: &[u8],
+        _flags: u32,
+        proceed: &mut dyn FnMut(Stage) -> bool,
+    ) -> Result<Signature, TokenError> {
+        if key != self.key.public_key().key_data() {
+            return Err(TokenError::UnknownKey);
+        }
+        if self.busy.swap(true, Ordering::SeqCst) {
+            self.overlaps.fetch_add(1, Ordering::SeqCst);
+        }
+        let pin_accepted = self.pin_wait.is_zero() || {
+            std::thread::sleep(self.pin_wait);
+            proceed(Stage::Pin)
+        };
+        let result = if pin_accepted && proceed(Stage::Touch) {
+            std::thread::sleep(self.touch_wait);
+            if self.never_touched.load(Ordering::SeqCst) {
+                self.busy.store(false, Ordering::SeqCst);
+                return Err(TokenError::NotTouched);
+            }
+            self.signatures.fetch_add(1, Ordering::SeqCst);
+            self.key
+                .try_sign(data)
+                .map_err(|e| TokenError::Device(e.to_string()))
+        } else {
+            Err(TokenError::Abandoned)
+        };
+        self.busy.store(false, Ordering::SeqCst);
+        result
+    }
+}
+
+/// What the stand-in dialog does once it is on screen.
+#[derive(Clone, Copy)]
+enum DialogBehaviour {
+    /// Stays until closed by the agent.
+    Stay,
+    /// The user dismisses it after half a second.
+    Dismiss,
+    /// Fails to start.
+    Broken,
+}
+
+struct Harness {
+    dir: TempDir,
+    socket: PathBuf,
+    token: Arc<SoftToken>,
+}
+
+impl Harness {
+    async fn start(touch: TouchPolicy, touch_wait: Duration, behaviour: DialogBehaviour) -> Self {
+        Self::start_with_pin(Duration::ZERO, touch, touch_wait, behaviour).await
+    }
+
+    async fn start_with_pin(
+        pin_wait: Duration,
+        touch: TouchPolicy,
+        touch_wait: Duration,
+        behaviour: DialogBehaviour,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+
+        run(Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", KEY_COMMENT, "-f"])
+            .arg(path("key")))
+        .await
+        .expect("generating the test key");
+        let token = Arc::new(SoftToken {
+            key: PrivateKey::read_openssh_file(&path("key")).unwrap(),
+            touch,
+            pin_wait,
+            touch_wait,
+            never_touched: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+            overlaps: AtomicUsize::new(0),
+            signatures: AtomicUsize::new(0),
+        });
+        // From here on the private key exists only inside the token.
+        std::fs::remove_file(path("key")).unwrap();
+
+        // Each run of the dialog writes its text to `shown.<pid>`.
+        let ending = match behaviour {
+            DialogBehaviour::Stay => "exec sleep 60",
+            DialogBehaviour::Dismiss => "sleep 0.5; exit 0",
+            DialogBehaviour::Broken => "exit 3",
+        };
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$YKH_TEXT\" > '{}/shown.'$$\n{ending}\n",
+            dir.path().display()
+        );
+        std::fs::write(path("dialog"), script).unwrap();
+        std::fs::set_permissions(path("dialog"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let settings = Settings {
+            dialog: Dialog::new(vec![path("dialog").to_string_lossy().into_owned()]),
+            touch_delay: Duration::from_millis(100),
+            known_hosts: vec![path("known_hosts")],
+            resolve_with_ssh: false,
+        };
+        let socket = path("agent.sock");
+        let listener = agent::bind(&socket).unwrap();
+        tokio::spawn(Agent::new(token.clone(), settings).serve(listener));
+        Self { dir, socket, token }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env("SSH_AUTH_SOCK", &self.socket)
+            .current_dir(self.dir.path())
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// `ssh-keygen -Y sign` over the agent; the signature lands next to the file.
+    fn sign_command(&self, file: &str) -> Command {
+        std::fs::write(self.path(file), format!("content of {file}")).unwrap();
+        let mut command = self.command("ssh-keygen");
+        command.args(["-Y", "sign", "-n", "test", "-f", "key.pub", file]);
+        command
+    }
+
+    async fn signature_is_valid(&self, file: &str) -> bool {
+        let mut command = self.command("ssh-keygen");
+        command
+            .args([
+                "-Y",
+                "check-novalidate",
+                "-n",
+                "test",
+                "-f",
+                "key.pub",
+                "-s",
+            ])
+            .arg(format!("{file}.sig"))
+            .stdin(std::fs::File::open(self.path(file)).unwrap());
+        run(&mut command).await.is_ok()
+    }
+
+    /// Texts and process ids of the dialogs shown so far.
+    fn dialogs(&self) -> Vec<(u32, String)> {
+        let mut shown: Vec<_> = std::fs::read_dir(self.dir.path())
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let pid = path
+                    .file_name()?
+                    .to_str()?
+                    .strip_prefix("shown.")?
+                    .parse()
+                    .ok()?;
+                Some((pid, std::fs::read_to_string(path).ok()?))
+            })
+            .collect();
+        shown.sort();
+        shown
+    }
+}
+
+/// Runs a command to completion; `Err` carries what it printed.
+async fn run(command: &mut Command) -> Result<String, String> {
+    let output = command
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if output.status.success() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    // A killed child that the agent has not reaped yet is a zombie, state `Z`.
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        !stat
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .starts_with('Z')
+    })
+}
+
+async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_are_listed() {
+    let harness = Harness::start(TouchPolicy::Always, Duration::ZERO, DialogBehaviour::Stay).await;
+    let listed = run(harness.command("ssh-add").arg("-L")).await.unwrap();
+    let expected = harness.token.key.public_key().to_openssh().unwrap();
+    assert_eq!(listed.trim(), expected);
+    assert!(listed.contains(KEY_COMMENT));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn touch_delivers_the_signature_and_closes_the_dialog() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(700),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    run(harness
+        .command("ssh-add")
+        .arg("-L")
+        .stdout(std::fs::File::create(harness.path("key.pub")).unwrap()))
+    .await
+    .ok();
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.signature_is_valid("message").await);
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1, "exactly one dialog per signature");
+    let (pid, text) = &dialogs[0];
+    assert!(text.contains("Коснись ключа"), "{text}");
+    assert!(
+        text.contains("ssh-keygen -Y sign"),
+        "the client is named: {text}"
+    );
+    assert!(
+        text.contains("namespace «test»"),
+        "the purpose is named: {text}"
+    );
+    assert!(text.contains(KEY_COMMENT), "the key is named: {text}");
+    eventually("the dialog is closed", || !process_is_alive(*pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dismissing_the_dialog_refuses_the_client_at_once() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_secs(3),
+        DialogBehaviour::Dismiss,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let refused = run(&mut harness.sign_command("message")).await;
+    let took = started.elapsed();
+    assert!(refused.is_err(), "the client must not get a signature");
+    assert!(
+        took < Duration::from_millis(2500),
+        "refused without waiting for the touch timeout, took {took:?}"
+    );
+    assert!(!harness.path("message.sig").exists());
+
+    // The simulated key is "touched" after the cancellation: the token does
+    // produce a signature, and it must reach nobody.
+    eventually("the abandoned operation finishes", || {
+        harness.token.signatures.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(!harness.path("message.sig").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_hanging_up_closes_the_dialog() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_secs(3),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    let mut client = harness
+        .sign_command("message")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    eventually("the dialog is shown", || harness.dialogs().len() == 1).await;
+    let pid = harness.dialogs()[0].0;
+    assert!(process_is_alive(pid));
+
+    client.kill().await.unwrap();
+    eventually("the dialog is closed", || !process_is_alive(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dialog_that_fails_to_start_does_not_block_signing() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(600),
+        DialogBehaviour::Broken,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.signature_is_valid("message").await);
+    assert_eq!(
+        harness.dialogs().len(),
+        2,
+        "the dialog is tried once more, then given up"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_abandoned_during_pin_entry_never_reaches_the_key() {
+    let harness = Harness::start_with_pin(
+        Duration::from_millis(800),
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    let mut client = harness
+        .sign_command("message")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    eventually("the token is asked", || {
+        harness.token.busy.load(Ordering::SeqCst)
+    })
+    .await;
+    client.kill().await.unwrap();
+
+    // The "PIN prompt" closes after the client is gone: the token must stop there.
+    eventually("the token is released", || {
+        !harness.token.busy.load(Ordering::SeqCst)
+    })
+    .await;
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+    assert!(harness.dialogs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn key_without_touch_shows_no_dialog() {
+    let harness = Harness::start(
+        TouchPolicy::Never,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.dialogs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_touch_policy_shows_the_dialog_only_when_signing_is_slow() {
+    let fast = Harness::start(TouchPolicy::Unknown, Duration::ZERO, DialogBehaviour::Stay).await;
+    std::fs::write(
+        fast.path("key.pub"),
+        fast.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+    run(&mut fast.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert!(
+        fast.dialogs().is_empty(),
+        "an instant signature needs no dialog"
+    );
+
+    let slow = Harness::start(
+        TouchPolicy::Unknown,
+        Duration::from_millis(700),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    std::fs::write(
+        slow.path("key.pub"),
+        slow.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+    run(&mut slow.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert_eq!(
+        slow.dialogs().len(),
+        1,
+        "a signature that waits gets a dialog"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signatures_are_made_one_at_a_time() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(500),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    let mut first = harness.sign_command("first");
+    let mut second = harness.sign_command("second");
+    let (a, b) = tokio::join!(run(&mut first), run(&mut second));
+    a.expect("first signature");
+    b.expect("second signature");
+    assert!(harness.signature_is_valid("first").await);
+    assert!(harness.signature_is_valid("second").await);
+    assert_eq!(harness.token.overlaps.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.dialogs().len(), 2);
+}
+
+/// A throwaway `sshd` that accepts the test key, for login scenarios.
+struct Server {
+    port: u16,
+    _process: tokio::process::Child,
+}
+
+impl Server {
+    async fn start(harness: &Harness) -> Option<Self> {
+        let sshd = Path::new("/usr/sbin/sshd");
+        if !sshd.exists() {
+            eprintln!("SKIPPED: {} is not installed", sshd.display());
+            return None;
+        }
+        let dir = harness.dir.path().display();
+        run(Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(harness.path("host_key")))
+        .await
+        .unwrap();
+        std::fs::write(
+            harness.path("authorized_keys"),
+            harness.token.key.public_key().to_openssh().unwrap(),
+        )
+        .unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        std::fs::write(
+            harness.path("sshd_config"),
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {dir}/host_key\n\
+                 AuthorizedKeysFile {dir}/authorized_keys\nStrictModes no\nUsePAM no\n\
+                 PidFile {dir}/sshd.pid\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+            ),
+        )
+        .unwrap();
+        // Everything the client needs is in a config file: the process that
+        // `-J` starts for the jump host inherits `-F` but not `-o` options.
+        std::fs::write(
+            harness.path("ssh_config"),
+            format!(
+                "Host *\n  IdentityAgent {}\n  UserKnownHostsFile {dir}/known_hosts\n\
+                 \x20 GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking accept-new\n\
+                 \x20 HashKnownHosts yes\n  BatchMode yes\n  PreferredAuthentications publickey\n\
+                 \x20 IdentityFile none\n  LogLevel ERROR\n",
+                harness.socket.display()
+            ),
+        )
+        .unwrap();
+        let process = Command::new(sshd)
+            .args(["-D", "-e", "-f"])
+            .arg(harness.path("sshd_config"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let address = format!("127.0.0.1:{port}");
+        eventually("sshd accepts connections", || {
+            std::net::TcpStream::connect(&address).is_ok()
+        })
+        .await;
+        Some(Self {
+            port,
+            _process: process,
+        })
+    }
+}
+
+fn current_user() -> String {
+    std::env::var("USER").expect("USER is set")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_dialog_names_the_user_and_the_verified_host() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let Some(server) = Server::start(&harness).await else {
+        return;
+    };
+    let port = server.port.to_string();
+
+    let output = run(harness.command("ssh").args([
+        "-F",
+        "ssh_config",
+        "-p",
+        &port,
+        "localhost",
+        "echo",
+        "logged-in",
+    ]))
+    .await
+    .expect("login succeeds");
+    assert!(output.contains("logged-in"), "{output}");
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1);
+    let text = &dialogs[0].1;
+    // `known_hosts` is hashed here: the name can only come from confirming
+    // the command line against the hash.
+    let expected = format!("Куда: {}@[localhost]:{port}", current_user());
+    assert!(
+        text.contains(&expected),
+        "expected {expected:?} in:\n{text}"
+    );
+    assert!(text.contains("есть в known_hosts"), "{text}");
+    assert!(!text.contains("хост назван клиентом"), "{text}");
+    assert!(
+        text.contains(&format!("Кто:  ssh -F ssh_config -p {port} localhost")),
+        "{text}"
+    );
+    // No warning lines; the ancestors' command lines are not ours to judge.
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("ВНИМАНИЕ"))
+        .collect();
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_through_a_jump_host_asks_twice_and_needs_no_clicks() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let Some(server) = Server::start(&harness).await else {
+        return;
+    };
+    let port = server.port.to_string();
+
+    // The same server plays both roles under two names.
+    let output = run(harness.command("ssh").args([
+        "-F",
+        "ssh_config",
+        "-J",
+        &format!("localhost:{port}"),
+        "-p",
+        &port,
+        "127.0.0.1",
+        "echo",
+        "logged-in",
+    ]))
+    .await
+    .expect("login through the jump host succeeds");
+    assert!(output.contains("logged-in"), "{output}");
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 2, "one dialog per hop");
+    let user = current_user();
+    let texts: Vec<&str> = dialogs.iter().map(|(_, text)| text.as_str()).collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains(&format!("Куда: {user}@[localhost]:{port}"))),
+        "a dialog for the jump host: {texts:#?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains(&format!("Куда: {user}@[127.0.0.1]:{port}"))),
+        "a dialog for the destination: {texts:#?}"
+    );
+    for (pid, _) in &dialogs {
+        eventually("the dialog is closed", || !process_is_alive(*pid)).await;
+    }
+    assert_eq!(harness.token.overlaps.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_missing_from_known_hosts_is_called_out() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let Some(server) = Server::start(&harness).await else {
+        return;
+    };
+    let port = server.port.to_string();
+
+    // The client accepts the host key without recording it anywhere.
+    run(harness.command("ssh").args([
+        "-F",
+        "ssh_config",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-p",
+        &port,
+        "localhost",
+        "true",
+    ]))
+    .await
+    .expect("login succeeds");
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1);
+    let text = &dialogs[0].1;
+    assert!(text.contains("<неизвестный хост>"), "{text}");
+    assert!(text.contains("ВНИМАНИЕ: host key"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_certificate_of_a_trusted_authority_names_the_host() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    // Reuse the server setup for its keys and configuration files.
+    let Some(_plain) = Server::start(&harness).await else {
+        return;
+    };
+    // Issue a certificate for the host key and start a server that presents it.
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(harness.path("ca")))
+    .await
+    .unwrap();
+    run(harness.command("ssh-keygen").args([
+        "-q",
+        "-s",
+        "ca",
+        "-h",
+        "-I",
+        "test-host",
+        "-n",
+        "localhost,db.example.com",
+        "host_key.pub",
+    ]))
+    .await
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dir = harness.dir.path().display().to_string();
+    let config = std::fs::read_to_string(harness.path("sshd_config")).unwrap();
+    let config = config
+        .lines()
+        .filter(|line| !line.starts_with("Port ") && !line.starts_with("PidFile "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(
+        harness.path("sshd_cert_config"),
+        format!(
+            "{config}\nPort {port}\nPidFile {dir}/sshd-cert.pid\n\
+             HostCertificate {dir}/host_key-cert.pub\n"
+        ),
+    )
+    .unwrap();
+    let _server = Command::new("/usr/sbin/sshd")
+        .args(["-D", "-e", "-f"])
+        .arg(harness.path("sshd_cert_config"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let address = format!("127.0.0.1:{port}");
+    eventually("sshd accepts connections", || {
+        std::net::TcpStream::connect(&address).is_ok()
+    })
+    .await;
+
+    // The client trusts the authority, not the host key itself.
+    let ca = std::fs::read_to_string(harness.path("ca.pub")).unwrap();
+    std::fs::write(
+        harness.path("known_hosts"),
+        format!("@cert-authority * {ca}"),
+    )
+    .unwrap();
+
+    let port = port.to_string();
+    run(harness
+        .command("ssh")
+        .args(["-F", "ssh_config", "-p", &port, "localhost", "true"]))
+    .await
+    .expect("login succeeds");
+
+    let text = only_dialog(&harness);
+    let expected = format!("Куда: {}@localhost, db.example.com", current_user());
+    assert!(
+        text.contains(&expected),
+        "expected {expected:?} in:\n{text}"
+    );
+    assert!(
+        text.contains("сертификат хоста подписан доверенным CA SHA256:"),
+        "{text}"
+    );
+    assert!(!text.contains("хост назван клиентом"), "{text}");
+}
+
+/// Speaks the agent protocol directly, to say things no honest client says.
+struct RawClient {
+    stream: tokio::net::UnixStream,
+}
+
+const SSH_AGENT_FAILURE: u8 = 5;
+const SSH_AGENT_SUCCESS: u8 = 6;
+const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
+const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
+const SSH_AGENTC_EXTENSION: u8 = 27;
+const SSH_MSG_USERAUTH_REQUEST: u8 = 50;
+
+fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn key_blob(key: &KeyData) -> Vec<u8> {
+    use ssh_agent_lib::ssh_encoding::Encode;
+    let mut blob = Vec::new();
+    key.encode(&mut blob).unwrap();
+    blob
+}
+
+/// A session announcement for `host`, signed with `signer` as a server would.
+fn bind_message(
+    host: &PrivateKey,
+    signer: &PrivateKey,
+    session_id: &[u8],
+    forwarding: bool,
+) -> Vec<u8> {
+    use ssh_agent_lib::ssh_encoding::Encode;
+    let signature: Signature = signer.try_sign(session_id).unwrap();
+    let mut signature_blob = Vec::new();
+    signature.encode(&mut signature_blob).unwrap();
+
+    let mut message = vec![SSH_AGENTC_EXTENSION];
+    put_string(&mut message, b"session-bind@openssh.com");
+    put_string(&mut message, &key_blob(host.public_key().key_data()));
+    put_string(&mut message, session_id);
+    put_string(&mut message, &signature_blob);
+    message.push(forwarding as u8);
+    message
+}
+
+impl RawClient {
+    async fn connect(harness: &Harness) -> Self {
+        Self {
+            stream: tokio::net::UnixStream::connect(&harness.socket)
+                .await
+                .unwrap(),
+        }
+    }
+
+    /// Sends one message and returns the type of the reply.
+    async fn request(&mut self, message: &[u8]) -> u8 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut frame = Vec::new();
+        put_string(&mut frame, message);
+        self.stream.write_all(&frame).await.unwrap();
+        let len = self.stream.read_u32().await.unwrap() as usize;
+        let mut reply = vec![0; len];
+        self.stream.read_exact(&mut reply).await.unwrap();
+        reply[0]
+    }
+
+    async fn bind(&mut self, host: &PrivateKey, session_id: &[u8], forwarding: bool) -> u8 {
+        self.request(&bind_message(host, host, session_id, forwarding))
+            .await
+    }
+
+    /// Asks for a login signature; `host` makes it a host-bound request.
+    async fn sign_login(
+        &mut self,
+        harness: &Harness,
+        session_id: &[u8],
+        host: Option<&PrivateKey>,
+    ) -> u8 {
+        let key = key_blob(harness.token.key.public_key().key_data());
+        let method: &[u8] = match host {
+            Some(_) => b"publickey-hostbound-v00@openssh.com",
+            None => b"publickey",
+        };
+        let mut data = Vec::new();
+        put_string(&mut data, session_id);
+        data.push(SSH_MSG_USERAUTH_REQUEST);
+        put_string(&mut data, b"root");
+        put_string(&mut data, b"ssh-connection");
+        put_string(&mut data, method);
+        data.push(1);
+        put_string(&mut data, b"ssh-ed25519");
+        put_string(&mut data, &key);
+        if let Some(host) = host {
+            put_string(&mut data, &key_blob(host.public_key().key_data()));
+        }
+
+        let mut message = vec![SSH_AGENTC_SIGN_REQUEST];
+        put_string(&mut message, &key);
+        put_string(&mut message, &data);
+        message.extend_from_slice(&0u32.to_be_bytes());
+        self.request(&message).await
+    }
+}
+
+/// A host the user trusts: its key is in `known_hosts` under `name`.
+async fn trusted_host(harness: &Harness, name: &str) -> PrivateKey {
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(harness.path(name)))
+    .await
+    .unwrap();
+    let public = std::fs::read_to_string(harness.path(&format!("{name}.pub"))).unwrap();
+    let mut known = std::fs::read_to_string(harness.path("known_hosts")).unwrap_or_default();
+    known.push_str(&format!("{name} {public}"));
+    std::fs::write(harness.path("known_hosts"), known).unwrap();
+    PrivateKey::read_openssh_file(&harness.path(name)).unwrap()
+}
+
+fn only_dialog(harness: &Harness) -> String {
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1, "{dialogs:#?}");
+    dialogs[0].1.clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_login_without_host_in_the_signature_is_marked_as_client_claim() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(200),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let server = trusted_host(&harness, "db.example.com").await;
+    let mut client = RawClient::connect(&harness).await;
+
+    assert_eq!(
+        client.bind(&server, b"session-1", false).await,
+        SSH_AGENT_SUCCESS
+    );
+    assert_eq!(
+        client.sign_login(&harness, b"session-1", None).await,
+        SSH_AGENT_SIGN_RESPONSE
+    );
+
+    let text = only_dialog(&harness);
+    assert!(text.contains("Куда: root@db.example.com"), "{text}");
+    assert!(
+        text.contains("хост назван клиентом, в самой подписи его нет"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwarding_host_cannot_pass_itself_off_as_the_destination() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(200),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    // The user forwarded the agent to `jump`, which they trust. `jump` is
+    // compromised: it opened its own session to some victim server and now
+    // announces that session under its own, trusted, host key.
+    let jump = trusted_host(&harness, "jump.example.com").await;
+    let mut client = RawClient::connect(&harness).await;
+    assert_eq!(
+        client.bind(&jump, b"session-to-jump", true).await,
+        SSH_AGENT_SUCCESS
+    );
+    assert_eq!(
+        client.bind(&jump, b"session-to-victim", false).await,
+        SSH_AGENT_SUCCESS
+    );
+
+    client
+        .sign_login(&harness, b"session-to-victim", None)
+        .await;
+
+    let text = only_dialog(&harness);
+    assert!(
+        !text.contains("jump.example.com"),
+        "the trusted name must not be shown:\n{text}"
+    );
+    assert!(text.contains("Куда: root@<хост не определён>"), "{text}");
+    assert!(
+        text.contains("ВНИМАНИЕ: клиент заявил другую сессию, чем подписывает"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ВНИМАНИЕ: запрос пришёл через проброшенный агент"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn announced_host_must_agree_with_the_signed_one() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(200),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let trusted = trusted_host(&harness, "db.example.com").await;
+    let other = trusted_host(&harness, "other.example.com").await;
+    let mut client = RawClient::connect(&harness).await;
+
+    // The announcement names one host, the data to be signed another.
+    assert_eq!(
+        client.bind(&trusted, b"session-1", false).await,
+        SSH_AGENT_SUCCESS
+    );
+    client
+        .sign_login(&harness, b"session-1", Some(&other))
+        .await;
+
+    let text = only_dialog(&harness);
+    assert!(!text.contains("example.com"), "{text}");
+    assert!(text.contains("Куда: root@<хост не определён>"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_or_misplaced_session_binds_are_refused() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(200),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let server = trusted_host(&harness, "db.example.com").await;
+    let impostor = trusted_host(&harness, "other.example.com").await;
+
+    // A signature made by another key does not bind the session.
+    let mut client = RawClient::connect(&harness).await;
+    let forged = bind_message(&server, &impostor, b"session-1", false);
+    assert_eq!(client.request(&forged).await, SSH_AGENT_FAILURE);
+
+    // A connection bound for authentication cannot be bound again.
+    let mut client = RawClient::connect(&harness).await;
+    assert_eq!(
+        client.bind(&server, b"session-1", false).await,
+        SSH_AGENT_SUCCESS
+    );
+    assert_eq!(
+        client.bind(&server, b"session-2", false).await,
+        SSH_AGENT_FAILURE
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dialog_states_the_touch_timeout_and_learns_the_real_one() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(1300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    // Nobody touches the key: the request fails when the key gives up.
+    harness.token.never_touched.store(true, Ordering::SeqCst);
+    assert!(run(&mut harness.sign_command("first")).await.is_err());
+    harness.token.never_touched.store(false, Ordering::SeqCst);
+    run(&mut harness.sign_command("second"))
+        .await
+        .expect("signing succeeds");
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 2);
+    let stated: Vec<bool> = ["На касание около 15 с.", "На касание около 1 с."]
+        .iter()
+        .map(|line| {
+            dialogs
+                .iter()
+                .filter(|(_, text)| text.contains(line))
+                .count()
+                == 1
+        })
+        .collect();
+    assert_eq!(
+        stated,
+        [true, true],
+        "the documented timeout first, the observed one afterwards: {dialogs:#?}"
+    );
+    for (_, text) in &dialogs {
+        assert!(text.contains("После «Отмены» ключ занят"), "{text}");
+    }
+}
