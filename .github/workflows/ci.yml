@@ -147,7 +147,7 @@ jobs:
           Copy-Item target/x86_64-pc-windows-msvc/release/yubihelper.exe dist-bin/yubihelper-x86_64-windows.exe
           dist-bin/yubihelper-x86_64-windows.exe --version
           $hash = (Get-FileHash -Algorithm SHA256 dist-bin/yubihelper-x86_64-windows.exe).Hash.ToLowerInvariant()
-          "$hash  yubihelper-x86_64-windows.exe" | Out-File -Encoding ascii -NoNewline dist-bin/yubihelper-x86_64-windows.exe.sha256
+          "$hash  yubihelper-x86_64-windows.exe" | Out-File -Encoding ascii dist-bin/yubihelper-x86_64-windows.exe.sha256
 
       - uses: actions/upload-artifact@v7
         with:

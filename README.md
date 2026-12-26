@@ -36,13 +36,13 @@ the servers.
 ## Install
 
 You need a YubiKey 5 with an SSH key in a PIV slot. The binaries are on the
-[releases page](https://github.com/lazovskiy/yubihelper/releases), each with
+[releases page](https://github.com/IvanKhramov/yubihelper/releases), each with
 its sha256 next to it.
 
 ### Linux (x86-64)
 
 ```sh
-curl -LO https://github.com/lazovskiy/yubihelper/releases/latest/download/yubihelper-x86_64-linux
+curl -LO https://github.com/IvanKhramov/yubihelper/releases/latest/download/yubihelper-x86_64-linux
 install -Dm755 yubihelper-x86_64-linux ~/.local/bin/yubihelper
 ```
 
@@ -54,7 +54,7 @@ source](BUILDING.md).
 ### macOS (Apple silicon and Intel, macOS 11+)
 
 ```sh
-curl -LO https://github.com/lazovskiy/yubihelper/releases/latest/download/yubihelper-universal-macos
+curl -LO https://github.com/IvanKhramov/yubihelper/releases/latest/download/yubihelper-universal-macos
 sudo mkdir -p /usr/local/bin
 sudo install -m755 yubihelper-universal-macos /usr/local/bin/yubihelper
 ```
@@ -69,9 +69,14 @@ xattr -d com.apple.quarantine yubihelper-universal-macos
 
 ### Windows (x86-64) and WSL2
 
-Download `yubihelper-x86_64-windows.exe` from the releases page and put it
-somewhere on your `PATH` (for example `%LOCALAPPDATA%\Programs\yubihelper\yubihelper.exe`).
-Smart card support (WinSCard) is built into Windows.
+```powershell
+$dir = "$env:LOCALAPPDATA\Programs\yubihelper"
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+Invoke-WebRequest -Uri "https://github.com/IvanKhramov/yubihelper/releases/latest/download/yubihelper-x86_64-windows.exe" -OutFile "$dir\yubihelper.exe"
+```
+
+Add `$env:LOCALAPPDATA\Programs\yubihelper` to your user `PATH`. Smart card
+support (WinSCard) is built into Windows.
 
 The Windows agent listens on the named pipe `\\.\pipe\yubihelper-agent`
 (accessible only to your user and LocalSystem) and shows the touch/PIN dialog
