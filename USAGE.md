@@ -1,0 +1,182 @@
+# Using yubihelper
+
+Options of the agent, the configuration file, marks, languages and
+limitations. For installing see the [README](README.md).
+
+## Running the agent
+
+```sh
+yubihelper keys             # public keys found on the YubiKey, for authorized_keys
+eval $(yubihelper agent)    # listens on $XDG_RUNTIME_DIR/yubihelper/agent.sock
+```
+
+`yubihelper agent` is started the way `ssh-agent` is: it goes to the
+background and prints the shell commands that set `SSH_AUTH_SOCK` and
+`SSH_AGENT_PID`.
+
+| Option | Meaning |
+|---|---|
+| `-a PATH` (`--socket`) | Socket path. Unlike `ssh-agent`, the default is the fixed path above, not a new one for every start. |
+| `-s`, `-c` | Print Bourne shell or C shell commands. Default: by `$SHELL`. |
+| `-D` | Stay in the foreground. |
+| `-d` | Stay in the foreground and log in detail. |
+| `-k` | Stop the agent named by `$SSH_AGENT_PID` and print the commands that unset the variables: `eval $(yubihelper agent -k)`. |
+| `-t LIFE` | How long the PIN stays in memory: seconds, `8h`, `1h30m`, or `forever`. Default: eight hours. The keys themselves never leave the agent's list, so this is what a lifetime means here. |
+| `COMMAND [ARG...]` | Run the command with the agent in its environment; the agent stops when the command ends. |
+
+Starting it again while it runs starts nothing: the command prints the
+variables of the running agent, so a shell profile can have the `eval` line
+as it is. Likewise a command is run with the agent that is already there,
+which then stays when the command ends. With `-D` or `-d` a second agent is
+an error, as is a socket some other program listens on. The only thing the
+agent replaces at the socket path is a socket of yours that nobody listens on
+any more; a file or a link there is an error and stays. In the background the
+log goes nowhere; run with `-D` or `-d` to read it. A request takes one line
+there: the program that asks, by name, where the login goes, and the key.
+The whole text of the dialog, command lines included, is logged only with
+`-d`.
+
+As a service of the graphical session (the unit runs `agent -D` and expects
+the binary in `~/.cargo/bin`, where `cargo install` puts it; change
+`ExecStart` if it is elsewhere):
+
+```sh
+install -Dm644 dist/yubihelper.service ~/.config/systemd/user/yubihelper.service
+systemctl --user enable --now yubihelper.service
+```
+
+Point `ssh` at the agent in `~/.ssh/config`. This works no matter which agent
+the desktop puts into `SSH_AUTH_SOCK`:
+
+```
+Host *
+    IdentityAgent ${XDG_RUNTIME_DIR}/yubihelper/agent.sock
+```
+
+`ssh-add` and `ssh-keygen -Y sign` only look at `SSH_AUTH_SOCK`; set it to the
+same path to use them with this agent. `ssh-add -D` makes the agent forget the
+PIN and read the slots again; do that after changing keys or the PIN with
+another tool. A remembered PIN that is no longer right costs one PIN retry.
+A PIN typed for a signature that is still waiting for the touch at that
+moment is not remembered either.
+
+## Marks: which `ssh` is the dialog for
+
+A dialog appears a moment after `ssh` is started, and so would the dialog of
+a request that something else slipped in at that moment. To tell them apart,
+let `ssh` show a mark. At the end of `~/.ssh/config`:
+
+```
+Match exec "yubihelper tag %h"
+```
+
+`ssh` then prints three emoji before it connects, and the dialogs for the
+requests of that very `ssh` process show the same three:
+
+```
+$ ssh db
+yubihelper: 🐢 🍌 🔑  db.example.com
+```
+
+- The agent picks the emoji at random and remembers them for the process that
+  ran the command. A request from a process that did not ask for a mark
+  shows, once marks are in use, a line saying that there is no mark.
+- Through a jump host there are two `ssh` processes, two marks and two
+  dialogs; the host name after the mark tells which is which.
+- Nothing is printed when the output is not a terminal (`git`, `scp` in a
+  script), and such requests have no mark.
+- The `Match` line starts a block: put it last, so that no option ends up
+  inside it. More than one `Match exec` in a file is fine. Add criteria in
+  front to limit it, e.g. `Match host *.example.com exec "…"`.
+- It raises the bar, it is not a proof: a program that reads the terminal and
+  draws a window over the real dialog gets around it.
+
+## Languages
+
+The dialogs speak English, Russian and Finnish. The language is that of the
+environment the agent is started in, read the way gettext reads it: `LC_ALL`,
+then `LC_MESSAGES`, then `LANG`, and `LANGUAGE` as a list of preferences on
+top (it is ignored in the `C` locale). Any other language, or none, is
+English.
+
+```sh
+LANG=fi_FI.UTF-8 yubihelper agent -D
+```
+
+An agent started with `eval $(yubihelper agent)` takes the language of
+that terminal and keeps it; a running agent does not follow the terminals of
+the `ssh` commands that use it. Log messages and errors on the command line
+are always in English. A dialog program of your own gets the language of the
+text in `YKH_LANG` (`en`, `ru`, `fi`). The Finnish text has not been read by
+a native speaker.
+
+## Configuration
+
+`~/.config/yubihelper/config.toml`, every key is optional:
+
+```toml
+socket = "~/.yubihelper/agent.sock"
+serial = 12345678        # which YubiKey, when several are connected
+slots = ["9a"]           # the keys to offer; default: every slot that has a certificate
+pin_cache_ttl = "8h"     # since the PIN was typed: seconds, a span, or "forever" (until exit or `ssh-add -D`); default "8h"; 0: ask every time
+
+[dialog]
+# The touch dialog. Default: the built-in one. Another program can be named
+# instead, see below. An empty list shows no dialog at all.
+command = ["my-touch-dialog", "--title={title}", "--text={text}"]
+pin = "builtin"          # or "pinentry": the system pinentry program
+touch_delay_ms = 250     # for keys with the "cached" touch policy
+
+[hosts]
+known_hosts = ["~/.ssh/known_hosts"]
+resolve_with_ssh = true  # run `ssh -G` to resolve aliases from ssh_config
+
+[policy]
+# Requests that are refused, not signed with a warning in the dialog.
+refuse = ["no-dialog"]   # default; also: "unknown-data", "host-mismatch"
+```
+
+What `refuse` can list:
+
+| Value | The request is refused when |
+|---|---|
+| `no-dialog` | the touch dialog was due and could not be shown. The key may have started to blink by then; do not touch it. On by default. |
+| `unknown-data` | the data to sign is neither an SSH login nor a signature of `ssh-keygen -Y sign`. |
+| `host-mismatch` | the server of a login cannot be determined: the client announced one session and signs another, or a forwarded agent relays a login that does not name the server in the signed data (an old `ssh` on the host in the middle does that). |
+
+`refuse = []` lets everything through to the key, with the warning in the
+dialog as the only notice.
+
+A program named in `dialog.command` is started when the key begins to wait
+for a touch and is killed when the wait is over. It must stay alive while it
+shows the dialog and exit by itself only when the user dismisses it: that is
+taken as "cancel". `{title}` and `{text}` in its arguments are replaced; the
+same values are in the environment as `YKH_TITLE` and `YKH_TEXT`, with the
+mark in `YKH_MARK` and the language of the text in `YKH_LANG`. If the program
+cannot be started, or fails as it starts twice in a row, the request is
+refused and the log says why; without `no-dialog` in `refuse` the signature
+goes on without a dialog instead. An empty `command` is not a dialog that
+failed: no dialog is wanted, and none is required.
+
+## Limitations
+
+- RSA 1024/2048 and ECDSA P-256/P-384 keys. RSA 3072/4096 and Ed25519 are not
+  supported by the `yubikey` crate this is built on.
+- RSA signatures are `rsa-sha2-256` and `rsa-sha2-512` only, no SHA-1.
+- SSH user certificates are not offered.
+- YubiKey 5 or newer: the serial number is read with a command older
+  firmware does not have.
+- The built-in dialogs are ordinary windows. Unlike `pinentry-gnome3`, whose
+  prompt belongs to the desktop shell, another program can imitate or cover
+  them. Set `pin = "pinentry"` to have the PIN asked that way.
+- The dialogs were tried in a real window on X11 and on GNOME with Wayland,
+  nowhere else. The window is created with the size its text needs, and the buttons stay at its bottom edge whatever
+  size the window system gives it. They have no frame of the window system: the
+  title bar is drawn by the dialog and has only a close button.
+- Emoji are in colour when the system has the Noto Color Emoji font, otherwise
+  in one colour from the font that comes with the program.
+- Linux is what it is used on daily. On macOS it was tried by hand with a
+  YubiKey and works, and the test suite passes in GitHub Actions, except
+  `tests/cli.rs` and `tests/process.rs`, which are for Linux only. The socket
+  there is `~/.yubihelper/agent.sock`, and the process is not protected from
+  being traced by the same user.
