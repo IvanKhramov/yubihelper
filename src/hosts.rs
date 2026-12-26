@@ -301,6 +301,8 @@ impl ClientTarget {
             if let Some(port) = self.ports.first() {
                 command.args(["-p", port]);
             }
+            #[cfg(windows)]
+            command.creation_flags(crate::platform::CREATE_NO_WINDOW);
             let run = command
                 .args(["--", name])
                 .stdin(std::process::Stdio::null())

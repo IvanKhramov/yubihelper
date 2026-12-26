@@ -381,15 +381,18 @@ impl Dialog {
             arg.replace("{title}", &text.title)
                 .replace("{text}", &text.body)
         };
-        Command::new(&self.command[0])
+        let mut command = Command::new(&self.command[0]);
+        command
             .args(self.command[1..].iter().map(substitute))
             .env("YKH_TITLE", &text.title)
             .env("YKH_TEXT", &text.body)
             .env("YKH_MARK", text.mark.as_deref().unwrap_or_default())
             .env("YKH_LANG", text.lang.code())
             .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(crate::platform::CREATE_NO_WINDOW);
+        command.spawn()
     }
 }
 

@@ -62,14 +62,24 @@ pub fn identify(pid: u32) -> Option<ProcessId> {
     look_up(pid).map(|seen| seen.id)
 }
 
+/// Identifies the parent of `pid`, if both exist.
+#[cfg(windows)]
+pub fn parent_of(pid: u32) -> Option<ProcessId> {
+    identify(look_up(pid)?.parent?)
+}
+
 /// The program that ran the helper `pid`.
 ///
-/// `ssh` runs the commands of its configuration as `$SHELL -c <command>`.
-/// The shell may replace itself with the command or stay as its parent; in
-/// the second case the program asked about is one step further up.
+/// `ssh` runs the commands of its configuration as `$SHELL -c <command>`
+/// (or `cmd.exe /c <command>` on Windows). The shell may replace itself with
+/// the command or stay as its parent; in the second case the program asked
+/// about is one step further up.
 pub fn invoker(pid: u32) -> Option<ProcessId> {
     let parent = look_up(look_up(pid)?.parent?)?;
-    let is_wrapper = matches!(parent.cmdline.as_slice(), [_, flag, _] if flag == "-c");
+    let is_wrapper = matches!(
+        parent.cmdline.as_slice(),
+        [_, flag, _] if flag == "-c" || flag.eq_ignore_ascii_case("/c")
+    );
     match (is_wrapper, parent.parent) {
         (true, Some(above)) => identify(above),
         _ => Some(parent.id),
@@ -96,7 +106,7 @@ pub fn process_chain(pid: u32) -> Vec<Process> {
             break;
         };
         let name = process.name().to_string_lossy().into_owned();
-        if !chain.is_empty() && name.starts_with("systemd") {
+        if !chain.is_empty() && is_session_root(&name) {
             break;
         }
         chain.push(Process {
@@ -113,6 +123,13 @@ pub fn process_chain(pid: u32) -> Vec<Process> {
     chain
 }
 
+fn is_session_root(name: &str) -> bool {
+    name.starts_with("systemd")
+        || name.eq_ignore_ascii_case("services.exe")
+        || name.eq_ignore_ascii_case("wininit.exe")
+        || name.eq_ignore_ascii_case("System")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +143,7 @@ mod tests {
         assert!(chain.len() <= MAX_DEPTH + 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn helper_run_directly_or_through_a_shell_has_the_same_invoker() {
         use std::io::{BufRead, BufReader};

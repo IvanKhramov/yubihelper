@@ -4572,6 +4572,7 @@ dependencies = [
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
  "ttf-parser",
+ "windows-sys 0.61.2",
  "yubikey",
  "zeroize",
 ]

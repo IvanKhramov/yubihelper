@@ -19,6 +19,10 @@ pub struct Config {
     pub serial: Option<u32>,
     /// PIV slots to offer, as hex numbers such as "9a". Default: every slot with a certificate.
     pub slots: Option<Vec<String>>,
+    /// SSH user certificate files to offer alongside the YubiKey's keys.
+    /// Read on every key listing so newly issued certificates are picked up
+    /// without restarting; missing, expired or unrelated files are skipped.
+    pub certificates: Vec<PathBuf>,
     /// How long the PIN stays in memory: seconds, a span such as "8h", or
     /// "forever" for until the agent exits or `ssh-add -D`. Absent: eight
     /// hours. Zero: ask every time.
@@ -129,6 +133,10 @@ impl Config {
             .map(|p| expand_home(p))
             .collect()
     }
+
+    pub fn certificates(&self) -> Vec<PathBuf> {
+        self.certificates.iter().map(|p| expand_home(p)).collect()
+    }
 }
 
 fn expand_home(path: &Path) -> PathBuf {
@@ -169,6 +177,7 @@ mod tests {
             socket = "~/agent.sock"
             serial = 12345678
             slots = ["9a", "82"]
+            certificates = ["~/.ssh/id_piv-cert.pub"]
             pin_cache_ttl = 0
 
             [dialog]
@@ -187,6 +196,10 @@ mod tests {
             platform::home_dir().join("agent.sock")
         );
         assert_eq!(config.serial, Some(12345678));
+        assert_eq!(
+            config.certificates(),
+            vec![platform::home_dir().join(".ssh/id_piv-cert.pub")]
+        );
         assert_eq!(config.pin_cache_ttl(), Some(Duration::ZERO));
         assert_eq!(
             config.known_hosts()[0],

@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,11 +11,14 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use ssh_key::PublicKey;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
 use yubihelper::agent::{self, Agent, Settings};
 use yubihelper::config::{Config, PinDialog};
-use yubihelper::daemon::{self, Fork, Shell};
+#[cfg(unix)]
+use yubihelper::daemon::Fork;
+use yubihelper::daemon::{self, Shell};
 use yubihelper::i18n::Lang;
 use yubihelper::pin::{self, PinCache, PinEntry, PinLife};
 use yubihelper::platform;
@@ -64,10 +69,10 @@ enum Command {
 
 #[derive(Debug, clap::Args)]
 struct AgentOptions {
-    /// Socket path; overrides the configuration file.
+    /// Socket or named pipe path; overrides the configuration file.
     #[arg(short = 'a', long, value_name = "PATH")]
     socket: Option<PathBuf>,
-    /// Print Bourne shell commands. Default, unless $SHELL looks like a csh.
+    /// Print Bourne shell commands. Default on Unix, unless $SHELL looks like a csh.
     #[arg(short = 's', conflicts_with = "csh")]
     sh: bool,
     /// Print C shell commands.
@@ -90,6 +95,10 @@ struct AgentOptions {
     /// Accepted for compatibility with `ssh-agent`; has no effect.
     #[arg(short = 'E', value_name = "HASH", hide = true)]
     fingerprint_hash: Option<String>,
+    /// Internal flag used when spawning the detached background agent on Windows.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    background_child: bool,
     /// Run this command with the agent in its environment; the agent stops
     /// when the command ends.
     #[arg(trailing_var_arg = true, value_name = "COMMAND")]
@@ -125,7 +134,7 @@ fn main() -> anyhow::Result<()> {
     }
     let config = Config::load(cli.config.as_deref())?;
     match cli.command {
-        Command::Agent(options) => run_agent(&config, options),
+        Command::Agent(options) => run_agent(&config, cli.config.as_deref(), options),
         Command::Keys => print_keys(&config),
         Command::Dialog { kind } => std::process::exit(show_dialog(kind)),
         Command::Tag {
@@ -198,12 +207,17 @@ fn show_dialog(kind: DialogKind) -> i32 {
     };
     match ui::run(&text("YKH_TITLE"), view) {
         Ok(ui::Outcome::Pin(pin)) => {
-            // Straight to the pipe: nothing keeps a copy in a buffer.
+            #[cfg(unix)]
             let written = std::io::stdout()
                 .as_fd()
                 .try_clone_to_owned()
                 .map(std::fs::File::from)
                 .and_then(|mut out| out.write_all(pin.as_bytes()));
+            #[cfg(windows)]
+            let written = {
+                let mut out = std::io::stdout().lock();
+                out.write_all(pin.as_bytes()).and_then(|()| out.flush())
+            };
             if written.is_ok() { 0 } else { FAILED }
         }
         // For the touch dialog leaving is all there is to say.
@@ -236,7 +250,28 @@ fn print_mark(socket: &Path, label: Option<&str>, always: bool) {
     }
 }
 
-fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
+fn agent_settings(config: &Config, lang: Lang) -> Settings {
+    Settings {
+        refuse: config.policy.refuse.clone(),
+        dialog: Dialog::new(config.dialog.command.clone()),
+        pin: match config.dialog.pin {
+            PinDialog::Builtin => PinEntry::builtin(),
+            PinDialog::Pinentry => PinEntry::Pinentry,
+        },
+        touch_delay: Duration::from_millis(config.dialog.touch_delay_ms),
+        known_hosts: config.known_hosts(),
+        certificates: config.certificates(),
+        resolve_with_ssh: config.hosts.resolve_with_ssh,
+        lang,
+    }
+}
+
+#[cfg(unix)]
+fn run_agent(
+    config: &Config,
+    _config_path: Option<&Path>,
+    options: AgentOptions,
+) -> anyhow::Result<()> {
     let shell = if options.csh {
         Shell::Csh
     } else if options.sh {
@@ -249,25 +284,14 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
     }
     // In the background the agent leaves the directory it was started in:
     // the path it announces and removes in the end must not depend on that.
-    let path = std::path::absolute(options.socket.unwrap_or_else(|| config.socket_path()))
-        .context("resolving the socket path")?;
+    let path =
+        platform::normalize_socket_path(&options.socket.unwrap_or_else(|| config.socket_path()))
+            .context("resolving the socket path")?;
     // The language of the terminal the agent is started from.
     let lang = Lang::from_env();
-    let settings = Settings {
-        refuse: config.policy.refuse.clone(),
-        dialog: Dialog::new(config.dialog.command.clone()),
-        pin: match config.dialog.pin {
-            PinDialog::Builtin => PinEntry::builtin(),
-            PinDialog::Pinentry => PinEntry::Pinentry,
-        },
-        touch_delay: Duration::from_millis(config.dialog.touch_delay_ms),
-        known_hosts: config.known_hosts(),
-        resolve_with_ssh: config.hosts.resolve_with_ssh,
-        lang,
-    };
     let agent = Agent::new(
         Arc::new(token(config, options.life)?.with_language(lang)),
-        settings,
+        agent_settings(config, lang),
     );
     // Starting twice gives the same agent: a shell profile can start it
     // without asking whether another shell already has. A foreground agent
@@ -364,6 +388,146 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
     // A signature may still be waiting for a touch on a blocking thread.
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
+}
+
+#[cfg(windows)]
+fn run_agent(
+    config: &Config,
+    config_path: Option<&Path>,
+    options: AgentOptions,
+) -> anyhow::Result<()> {
+    let shell = if options.csh {
+        Shell::Csh
+    } else if options.sh {
+        Shell::Sh
+    } else {
+        Shell::detect(std::env::var_os("SHELL").as_deref())
+    };
+    if options.kill {
+        return kill_agent(shell);
+    }
+    let path =
+        platform::normalize_socket_path(&options.socket.unwrap_or_else(|| config.socket_path()))
+            .context("resolving the named pipe path")?;
+
+    if !options.foreground
+        && !options.debug
+        && let Some(Ok(pid)) = agent::running(&path)
+    {
+        if options.command.is_empty() {
+            print!("{}", shell.start_commands(&path, pid));
+            return Ok(());
+        }
+        let status = std::process::Command::new(&options.command[0])
+            .args(&options.command[1..])
+            .env("SSH_AUTH_SOCK", &path)
+            .env("SSH_AGENT_PID", pid.to_string())
+            .status()
+            .with_context(|| format!("running {}", options.command[0].display()))?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    if !options.command.is_empty() {
+        let child_pid = spawn_background_windows_agent(config_path, &path, options.life)?;
+        let status = std::process::Command::new(&options.command[0])
+            .args(&options.command[1..])
+            .env("SSH_AUTH_SOCK", &path)
+            .env("SSH_AGENT_PID", child_pid.to_string())
+            .status();
+        let _ = daemon::terminate(child_pid);
+        let status = status.with_context(|| format!("running {}", options.command[0].display()))?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    if !options.foreground && !options.debug {
+        let pid = spawn_background_windows_agent(config_path, &path, options.life)?;
+        print!("{}", shell.start_commands(&path, pid));
+        std::io::stdout().flush()?;
+        return Ok(());
+    }
+
+    let lang = Lang::from_env();
+    let agent = Agent::new(
+        Arc::new(token(config, options.life)?.with_language(lang)),
+        agent_settings(config, lang),
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    let result = runtime.block_on(async {
+        let listener = agent::bind(&path).with_context(|| format!("binding {}", path.display()))?;
+        if !options.background_child {
+            print!("{}", shell.start_commands(&path, std::process::id()));
+            std::io::stdout().flush()?;
+        }
+        log::info!("listening on {}", path.display());
+        tokio::select! {
+            result = agent.serve(listener) => result.context("serving"),
+            _ = tokio::signal::ctrl_c() => Ok(()),
+        }
+    });
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+/// Spawns a detached, windowless background agent on Windows and waits until
+/// it accepts connections on `path` (or exits with an error).
+#[cfg(windows)]
+fn spawn_background_windows_agent(
+    config_path: Option<&Path>,
+    path: &Path,
+    life: Option<PinLife>,
+) -> anyhow::Result<u32> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command as Process, Stdio};
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+
+    let exe = std::env::current_exe().context("locating yubihelper executable")?;
+    let mut command = Process::new(exe);
+    if let Some(config_path) = config_path {
+        command.arg("--config").arg(config_path);
+    }
+    command
+        .args(["agent", "-D", "--background-child", "--socket"])
+        .arg(path);
+    if let Some(life) = life {
+        let text = match life {
+            PinLife::Forever => "forever".to_owned(),
+            PinLife::For(duration) => duration.as_secs().to_string(),
+        };
+        command.args(["-t", &text]);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .context("starting the background agent")?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Some(Ok(pid)) = agent::running(path) {
+            return Ok(pid);
+        }
+        if let Some(status) = child.try_wait().context("checking the background agent")? {
+            let mut stderr = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_string(&mut stderr);
+            }
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                anyhow::bail!("background agent exited with {status}");
+            }
+            anyhow::bail!("{detail}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    anyhow::bail!("timed out waiting for agent on {}", path.display());
 }
 
 /// `ssh-agent -k`: stops the agent the environment names.

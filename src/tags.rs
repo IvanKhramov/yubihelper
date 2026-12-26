@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -114,7 +115,36 @@ impl Marks {
 
 /// Fills `buffer` from the system's random number generator.
 pub fn system_random(buffer: &mut [u8]) -> io::Result<()> {
-    std::fs::File::open("/dev/urandom")?.read_exact(buffer)
+    #[cfg(unix)]
+    {
+        std::fs::File::open("/dev/urandom")?.read_exact(buffer)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+        };
+        let len = u32::try_from(buffer.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "random buffer too large"))?;
+        // SAFETY: `buffer` is valid for `len` writable bytes and algorithm is null
+        // with `BCRYPT_USE_SYSTEM_PREFERRED_RNG`.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+                status as u32
+            )))
+        }
+    }
 }
 
 /// Body of the agent's answer: `string mark`, `boolean fresh`.
@@ -132,9 +162,52 @@ fn take_string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(value)
 }
 
+/// Connects to the agent socket or named pipe.
+#[cfg(unix)]
+pub(crate) fn connect(socket: &Path) -> io::Result<UnixStream> {
+    let stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    Ok(stream)
+}
+
+/// Connects to the agent named pipe, retrying briefly if all instances are busy.
+#[cfg(windows)]
+pub(crate) fn connect(pipe: &Path) -> io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    let normalized = crate::platform::normalize_windows_pipe(&pipe.to_string_lossy());
+    let wide: Vec<u16> = std::ffi::OsStr::new(&normalized)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    loop {
+        match OpenOptions::new().read(true).write(true).open(&normalized) {
+            Ok(file) => return Ok(file),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, e));
+                }
+                let wait_ms = remaining.as_millis().min(500) as u32;
+                // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+                unsafe {
+                    WaitNamedPipeW(wide.as_ptr(), wait_ms.max(1));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Asks the agent listening on `socket` for the mark of the calling program.
 pub fn request(socket: &Path) -> io::Result<(String, bool)> {
-    let answer = ask(UnixStream::connect(socket)?, EXTENSION)?;
+    let answer = ask(connect(socket)?, EXTENSION)?;
     let mut rest = answer.as_slice();
     let mark = take_string(&mut rest).ok_or_else(malformed)?;
     let mark = std::str::from_utf8(mark).map_err(|_| malformed())?;
@@ -144,10 +217,10 @@ pub fn request(socket: &Path) -> io::Result<(String, bool)> {
     }
 }
 
-/// Asks the agent listening on `socket` for its process id. An agent that
+/// Asks the agent listening on `stream` for its process id. An agent that
 /// is not this program does not know the question, which is an error here.
-pub fn agent_pid(socket: UnixStream) -> io::Result<u32> {
-    match ask(socket, PID_EXTENSION)?.as_slice().try_into() {
+pub fn agent_pid<S: Read + Write>(stream: S) -> io::Result<u32> {
+    match ask(stream, PID_EXTENSION)?.as_slice().try_into() {
         Ok(pid) => Ok(u32::from_be_bytes(pid)),
         Err(_) => Err(malformed()),
     }
@@ -159,15 +232,13 @@ fn malformed() -> io::Error {
 
 /// Sends an extension request without a body and returns the body of the
 /// answer.
-fn ask(mut stream: UnixStream, extension: &str) -> io::Result<Vec<u8>> {
-    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
-    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-
+fn ask<S: Read + Write>(mut stream: S, extension: &str) -> io::Result<Vec<u8>> {
     let mut message = vec![AGENTC_EXTENSION];
     message.extend_from_slice(&(extension.len() as u32).to_be_bytes());
     message.extend_from_slice(extension.as_bytes());
     stream.write_all(&(message.len() as u32).to_be_bytes())?;
     stream.write_all(&message)?;
+    stream.flush()?;
 
     let mut len = [0u8; 4];
     stream.read_exact(&mut len)?;

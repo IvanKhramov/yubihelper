@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::i18n::Lang;
 use crate::locked;
+use crate::peer::ProcessId;
 use crate::platform;
 
 /// Width of the dialog content; longer lines wrap. The longest of the usual
@@ -383,7 +384,7 @@ struct App {
     view: View,
     state: State,
     /// Whoever started the dialog; without it the dialog has no purpose.
-    parent: u32,
+    parent: Option<ProcessId>,
     resize_requests: u32,
     result: Arc<Mutex<Option<Outcome>>>,
 }
@@ -408,7 +409,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(wanted));
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if std::os::unix::process::parent_id() != self.parent {
+        if !platform::parent_is_alive(self.parent) {
             self.state.outcome.get_or_insert(Outcome::Cancelled);
         }
         if let Some(outcome) = self.state.outcome.take() {
@@ -438,7 +439,7 @@ pub fn run(title: &str, view: View) -> Result<Outcome, String> {
     let app = App {
         view,
         state: State::default(),
-        parent: std::os::unix::process::parent_id(),
+        parent: platform::parent_process(),
         resize_requests: 0,
         result: result.clone(),
     };

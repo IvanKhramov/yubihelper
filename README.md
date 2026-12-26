@@ -67,6 +67,19 @@ avoids that, and for a blocked copy this helps:
 xattr -d com.apple.quarantine yubihelper-universal-macos
 ```
 
+### Windows (x86-64) and WSL2
+
+Download `yubihelper-x86_64-windows.exe` from the releases page and put it
+somewhere on your `PATH` (for example `%LOCALAPPDATA%\Programs\yubihelper\yubihelper.exe`).
+Smart card support (WinSCard) is built into Windows.
+
+The Windows agent listens on the named pipe `\\.\pipe\yubihelper-agent`
+(accessible only to your user and LocalSystem) and shows the touch/PIN dialog
+natively on your Windows desktop. To share it with **WSL2** without
+`usbipd-win` (so the YubiKey stays available to Windows browsers for FIDO2 /
+Passkeys), bridge the pipe with `npiperelay.exe` and `socat` — see
+[USAGE.md](USAGE.md#windows-and-wsl2).
+
 ## Set up
 
 **1. Check that the key is seen.** This prints the public keys, in the form
@@ -95,6 +108,8 @@ Host *
     IdentityAgent ${XDG_RUNTIME_DIR}/yubihelper/agent.sock
     # macOS
     # IdentityAgent ~/.yubihelper/agent.sock
+    # Windows (OpenSSH)
+    # IdentityAgent //./pipe/yubihelper-agent
 
 # Optional, at the very end of the file: the emoji mark.
 Match exec "yubihelper tag %h"
@@ -116,8 +131,9 @@ The dialog with the same three emoji appears; read it and touch the key.
   under any agent.
 - **A touch wait cannot be interrupted.** After "Cancel" the client is refused
   at once, but the key stays busy for about 15 seconds.
-- **Keys:** RSA 1024/2048 and ECDSA P-256/P-384. No Ed25519, no RSA 3072/4096, no
-  SSH user certificates.
+- **Keys:** RSA 1024/2048 and ECDSA P-256/P-384, plus OpenSSH user
+  certificates backed by those keys (`CertificateFile` in `ssh_config` or
+  `certificates` in `config.toml`). No Ed25519, no RSA 3072/4096.
 - **The dialog informs, it does not authorise.** If the key blinks and there
   is no dialog, do not touch it.
 

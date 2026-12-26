@@ -5,19 +5,23 @@
 //! the signature, the user dismissing the dialog, or the client hanging up.
 
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use ssh_agent_lib::proto::{Extension, Identity, PublicCredential, Request, Response, SignRequest};
+use ssh_agent_lib::proto::{Extension, Identity, PublicCredential, Request, Response};
 use ssh_agent_lib::ssh_encoding::{Decode, Encode};
+use ssh_key::certificate::{CertType, Certificate};
 use ssh_key::public::KeyData;
 use ssh_key::{HashAlg, Signature};
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
@@ -25,6 +29,7 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tokio_util::sync::CancellationToken;
 
+use crate::hostcert;
 use crate::hosts::{ClientTarget, HostKeys, HostMatch};
 use crate::i18n::Lang;
 use crate::locked;
@@ -49,6 +54,7 @@ const DIALOG_ATTEMPTS: u32 = 2;
 const MAX_BINDS: usize = 16;
 
 const SESSION_BIND: &str = "session-bind@openssh.com";
+const AGENTC_SIGN_REQUEST: u8 = 13;
 
 /// Touch timeout of a YubiKey as documented by Yubico.
 const DEFAULT_TOUCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -82,6 +88,8 @@ pub struct Settings {
     /// dialog is shown.
     pub touch_delay: Duration,
     pub known_hosts: Vec<PathBuf>,
+    /// User certificate files to offer alongside the token's keys.
+    pub certificates: Vec<PathBuf>,
     pub resolve_with_ssh: bool,
     /// The language of the dialogs.
     pub lang: Lang,
@@ -137,7 +145,7 @@ struct Session {
 
 #[derive(Debug, thiserror::Error)]
 enum Refusal {
-    #[error("certificates are not supported")]
+    #[error("only user certificates are supported")]
     Certificate,
     #[error("cancelled: {0}")]
     Cancelled(&'static str),
@@ -161,6 +169,7 @@ impl Agent {
     }
 
     /// Accepts connections until the listener fails for good.
+    #[cfg(unix)]
     pub async fn serve(self: Arc<Self>, listener: UnixListener) -> io::Result<()> {
         loop {
             match listener.accept().await {
@@ -177,6 +186,18 @@ impl Agent {
         }
     }
 
+    /// Accepts connections on a Windows named pipe until interrupted.
+    #[cfg(windows)]
+    pub async fn serve(self: Arc<Self>, mut listener: NamedPipeListener) -> io::Result<()> {
+        loop {
+            let server = listener.accept().await?;
+            let peer_pid = pipe_client_pid(&server);
+            let agent = self.clone();
+            tokio::spawn(async move { agent.serve_stream(server, peer_pid).await });
+        }
+    }
+
+    #[cfg(unix)]
     async fn connection(self: Arc<Self>, stream: UnixStream) {
         // The mode of the socket file keeps other users out, but the file is
         // only as private as its directory. Who is really there, the kernel
@@ -193,6 +214,14 @@ impl Agent {
             }
         };
         let peer_pid = peer.pid().and_then(|pid| u32::try_from(pid).ok());
+        self.serve_stream(stream, peer_pid).await;
+    }
+
+    async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
+        self: Arc<Self>,
+        stream: S,
+        peer_pid: Option<u32>,
+    ) {
         let mut session = Session {
             peer_pid,
             binds: Vec::new(),
@@ -213,8 +242,21 @@ impl Agent {
                     _ => return,
                 },
             };
-            let response = match Request::decode(&mut &frame[..]) {
+            let decoded = match Request::decode(&mut &frame[..]) {
                 Ok(Request::SignRequest(request)) => {
+                    Ok(DecodedRequest::Sign(SignPayload::Credential {
+                        credential: request.credential,
+                        data: request.data,
+                        flags: request.flags,
+                    }))
+                }
+                Ok(request) => Ok(DecodedRequest::Other(request)),
+                Err(e) => decode_sign_request_fallback(&frame)
+                    .map(DecodedRequest::Sign)
+                    .ok_or(e),
+            };
+            let response = match decoded {
+                Ok(DecodedRequest::Sign(request)) => {
                     let cancel = CancellationToken::new();
                     let work = self.sign(&session, request, cancel.clone());
                     tokio::pin!(work);
@@ -235,7 +277,7 @@ impl Agent {
                         }
                     }
                 }
-                Ok(request) => self.handle(&mut session, request).await,
+                Ok(DecodedRequest::Other(request)) => self.handle(&mut session, request).await,
                 Err(e) => {
                     log::debug!("undecodable request: {e}");
                     Response::Failure
@@ -257,15 +299,8 @@ impl Agent {
 
     async fn handle(&self, session: &mut Session, request: Request) -> Response {
         match request {
-            Request::RequestIdentities => match self.keys().await {
-                Ok(keys) => Response::IdentitiesAnswer(
-                    keys.into_iter()
-                        .map(|k| Identity {
-                            credential: PublicCredential::Key(k.key),
-                            comment: k.comment,
-                        })
-                        .collect(),
-                ),
+            Request::RequestIdentities => match self.identities().await {
+                Ok(identities) => Response::IdentitiesAnswer(identities),
                 Err(e) => {
                     log::warn!("listing keys: {e}");
                     Response::Failure
@@ -330,10 +365,28 @@ impl Agent {
             .map_err(Refusal::Token)
     }
 
+    async fn identities(&self) -> Result<Vec<Identity>, Refusal> {
+        let keys = self.keys().await?;
+        let mut identities = Vec::new();
+        if !self.settings.certificates.is_empty() && !keys.is_empty() {
+            let paths = self.settings.certificates.clone();
+            let slot_keys = keys.clone();
+            let certs = spawn_blocking(move || load_user_certificates(&paths, &slot_keys))
+                .await
+                .unwrap_or_default();
+            identities.extend(certs);
+        }
+        identities.extend(keys.into_iter().map(|k| Identity {
+            credential: PublicCredential::Key(k.key),
+            comment: k.comment,
+        }));
+        Ok(identities)
+    }
+
     async fn sign(
         &self,
         session: &Session,
-        request: SignRequest,
+        request: SignPayload,
         cancel: CancellationToken,
     ) -> Response {
         match self.try_sign(session, request, cancel).await {
@@ -348,11 +401,26 @@ impl Agent {
     async fn try_sign(
         &self,
         session: &Session,
-        request: SignRequest,
+        request: SignPayload,
         cancel: CancellationToken,
     ) -> Result<Signature, Refusal> {
-        let PublicCredential::Key(key) = request.credential else {
-            return Err(Refusal::Certificate);
+        let (key, data, flags) = match request {
+            SignPayload::Credential {
+                credential: PublicCredential::Key(key),
+                data,
+                flags,
+            } => (key, data, flags),
+            SignPayload::Credential {
+                credential: PublicCredential::Cert(cert),
+                data,
+                flags,
+            } => {
+                if cert.cert_type() != CertType::User {
+                    return Err(Refusal::Certificate);
+                }
+                (cert.public_key().clone(), data, flags)
+            }
+            SignPayload::UserCertKey { key, data, flags } => (key, data, flags),
         };
         let info = self
             .keys()
@@ -360,7 +428,7 @@ impl Agent {
             .into_iter()
             .find(|k| k.key == key)
             .ok_or(TokenError::UnknownKey)?;
-        let details = self.describe(session, &info, &request.data).await;
+        let details = self.describe(session, &info, &data).await;
         let text = prompt::render(&details);
         log::info!("signature requested: {}", prompt::summary(&details));
         log::debug!("the dialog of that request:\n{}", text.body);
@@ -387,7 +455,7 @@ impl Agent {
                 pin: self.settings.pin.clone(),
                 details: details.clone(),
             };
-            spawn_blocking(move || token.sign(&key, &request.data, request.flags, &mut attending))
+            spawn_blocking(move || token.sign(&key, &data, flags, &mut attending))
         };
 
         let mut dialog = TouchDialog::new(
@@ -598,7 +666,107 @@ impl Session {
     }
 }
 
+enum DecodedRequest {
+    Sign(SignPayload),
+    Other(Request),
+}
+
+enum SignPayload {
+    Credential {
+        credential: PublicCredential,
+        data: Vec<u8>,
+        flags: u32,
+    },
+    UserCertKey {
+        key: KeyData,
+        data: Vec<u8>,
+        flags: u32,
+    },
+}
+
+/// Fallback parser for `SSH_AGENTC_SIGN_REQUEST` carrying a valid-forever user
+/// certificate (`valid_before == u64::MAX`), which `ssh_key::Certificate` refuses
+/// to decode.
+fn decode_sign_request_fallback(frame: &[u8]) -> Option<SignPayload> {
+    let (&tag, mut reader) = frame.split_first()?;
+    if tag != AGENTC_SIGN_REQUEST {
+        return None;
+    }
+    let blob = Vec::<u8>::decode(&mut reader).ok()?;
+    let data = Vec::<u8>::decode(&mut reader).ok()?;
+    let flags = u32::decode(&mut reader).ok()?;
+    if !reader.is_empty() {
+        return None;
+    }
+    let key = hostcert::user_cert_public_key(&blob)?;
+    Some(SignPayload::UserCertKey { key, data, flags })
+}
+
+/// Reads configured OpenSSH user certificate files and returns the currently
+/// valid certificates whose public key lives on the token.
+fn load_user_certificates(paths: &[PathBuf], keys: &[KeyInfo]) -> Vec<Identity> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut out = Vec::new();
+    for path in paths {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                log::debug!("certificate {}: {e}", path.display());
+                continue;
+            }
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cert = match Certificate::from_openssh(trimmed) {
+                Ok(cert) => cert,
+                Err(e) => {
+                    log::debug!("certificate {}: {e}", path.display());
+                    continue;
+                }
+            };
+            if cert.cert_type() != CertType::User {
+                log::debug!("certificate {}: not a user certificate", path.display());
+                continue;
+            }
+            if !(cert.valid_after() <= now && now < cert.valid_before()) {
+                log::debug!(
+                    "certificate {} ({}): outside validity window",
+                    path.display(),
+                    cert.key_id()
+                );
+                continue;
+            }
+            let Some(slot_key) = keys.iter().find(|k| &k.key == cert.public_key()) else {
+                log::debug!(
+                    "certificate {} ({}): public key is not on this token",
+                    path.display(),
+                    cert.key_id()
+                );
+                continue;
+            };
+            let comment = if !cert.comment().is_empty() {
+                cert.comment().to_owned()
+            } else if !cert.key_id().is_empty() {
+                cert.key_id().to_owned()
+            } else {
+                slot_key.comment.clone()
+            };
+            out.push(Identity {
+                credential: PublicCredential::Cert(Box::new(cert)),
+                comment,
+            });
+        }
+    }
+    out
+}
+
 /// Who may talk to the agent: its own user and root, as with `ssh-agent`.
+#[cfg(any(unix, test))]
 fn peer_allowed(peer_uid: u32, own_uid: u32) -> bool {
     peer_uid == own_uid || peer_uid == 0
 }
@@ -774,11 +942,13 @@ impl<'a> TouchDialog<'a> {
 }
 
 /// Creates the agent socket, readable and writable by the owner only.
+#[cfg(unix)]
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
     listen(bind_std(path)?)
 }
 
 /// The same outside of an async runtime, for a process that is yet to fork.
+#[cfg(unix)]
 pub fn bind_std(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
     if let Some(parent) = path.parent().filter(|parent| !parent.exists()) {
         std::fs::DirBuilder::new()
@@ -787,19 +957,7 @@ pub fn bind_std(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
             .create(parent)?;
     }
     if let Some(running) = running(path) {
-        return Err(match running {
-            Ok(pid) => io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!(
-                    "another agent, pid {pid}, is listening on {}",
-                    path.display()
-                ),
-            ),
-            Err(e) => io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("another agent is listening on {}: {e}", path.display()),
-            ),
-        });
+        return Err(already_running_error(path, running));
     }
     remove_stale_socket(path)?;
     let listener = std::os::unix::net::UnixListener::bind(path)?;
@@ -807,10 +965,27 @@ pub fn bind_std(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
     Ok(listener)
 }
 
+fn already_running_error(path: &Path, running: io::Result<u32>) -> io::Error {
+    match running {
+        Ok(pid) => io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!(
+                "another agent, pid {pid}, is listening on {}",
+                path.display()
+            ),
+        ),
+        Err(e) => io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("another agent is listening on {}: {e}", path.display()),
+        ),
+    }
+}
+
 /// Removes the socket a previous agent left at `path`.
 ///
 /// Nobody listens there, the caller has checked. Only a socket of this user
 /// is removed: anything else at that path is not the agent's to delete.
+#[cfg(unix)]
 fn remove_stale_socket(path: &Path) -> io::Result<()> {
     let found = match std::fs::symlink_metadata(path) {
         Ok(found) => found,
@@ -834,12 +1009,14 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
 
 /// The file of a socket, as told from another file that took its place
 /// under the same name.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SocketFile {
     device: u64,
     inode: u64,
 }
 
+#[cfg(unix)]
 impl SocketFile {
     /// The file that is at `path` now.
     pub fn at(path: &Path) -> io::Result<Self> {
@@ -860,15 +1037,196 @@ impl SocketFile {
 }
 
 /// Hands a socket made by [`bind_std`] to the async runtime.
+#[cfg(unix)]
 pub fn listen(listener: std::os::unix::net::UnixListener) -> io::Result<UnixListener> {
     listener.set_nonblocking(true)?;
     UnixListener::from_std(listener)
 }
 
+/// A named pipe listener on Windows whose DACL grants access only to the
+/// current user and LocalSystem, rejecting remote SMB clients.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct NamedPipeListener {
+    pipe_name: String,
+    current: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+#[cfg(windows)]
+impl NamedPipeListener {
+    async fn accept(&mut self) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        self.current.connect().await?;
+        let next = create_windows_pipe(&self.pipe_name, false)?;
+        Ok(std::mem::replace(&mut self.current, next))
+    }
+}
+
+/// Creates the Windows named pipe listener. Must be called inside a Tokio runtime.
+#[cfg(windows)]
+pub fn bind(path: &Path) -> io::Result<NamedPipeListener> {
+    let path = platform::normalize_socket_path(path)?;
+    if let Some(running) = running(&path) {
+        return Err(already_running_error(&path, running));
+    }
+    let pipe_name = path.to_string_lossy().into_owned();
+    let current = create_windows_pipe(&pipe_name, true)?;
+    Ok(NamedPipeListener { pipe_name, current })
+}
+
+#[cfg(windows)]
+fn create_windows_pipe(
+    pipe_name: &str,
+    first: bool,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+    let sd = OwnerSecurityDescriptor::for_current_user()?;
+    let mut attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.ptr,
+        bInheritHandle: 0,
+    };
+    let mut options = ServerOptions::new();
+    options
+        .first_pipe_instance(first)
+        .pipe_mode(PipeMode::Byte)
+        .reject_remote_clients(true);
+    // SAFETY: `attrs` points to a valid security descriptor that stays alive
+    // for the duration of `CreateNamedPipeW`.
+    unsafe { options.create_with_security_attributes_raw(pipe_name, (&raw mut attrs).cast()) }
+}
+
+#[cfg(windows)]
+struct OwnerSecurityDescriptor {
+    ptr: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+}
+
+#[cfg(windows)]
+impl OwnerSecurityDescriptor {
+    fn for_current_user() -> io::Result<Self> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+
+        let sid = current_user_sid()?;
+        // Protected DACL: Generic All only for the current user and LocalSystem.
+        let sddl = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)");
+        let wide: Vec<u16> = OsStr::new(&sddl)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated UTF-16; `ptr` receives a LocalAlloc'd SD.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut ptr,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { ptr })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnerSecurityDescriptor {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::LocalFree;
+        if !self.ptr.is_null() {
+            // SAFETY: `ptr` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+            unsafe {
+                LocalFree(self.ptr);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = std::ptr::null_mut();
+    // SAFETY: queries the current process's access token.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    struct TokenGuard(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = TokenGuard(token);
+
+    let mut needed = 0u32;
+    // SAFETY: probing required buffer size for `TokenUser`.
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &raw mut needed);
+    }
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    // SAFETY: `buffer` has `needed` writable bytes.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &raw mut needed,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` at buffer start.
+    let user_sid = unsafe { (*(buffer.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+    let mut sid_wide: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: `user_sid` is valid while `buffer` lives; `sid_wide` is freed with `LocalFree`.
+    if unsafe { ConvertSidToStringSidW(user_sid, &raw mut sid_wide) } == 0 || sid_wide.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `sid_wide` is a NUL-terminated UTF-16 string.
+    let sid = unsafe {
+        let mut len = 0usize;
+        while *sid_wide.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide, len));
+        LocalFree(sid_wide.cast());
+        text
+    };
+    Ok(sid)
+}
+
+#[cfg(windows)]
+fn pipe_client_pid(server: &tokio::net::windows::named_pipe::NamedPipeServer) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+
+    let mut pid = 0u32;
+    // SAFETY: `server` holds a valid connected named pipe handle.
+    let ok = unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &raw mut pid) };
+    (ok != 0 && pid != 0).then_some(pid)
+}
+
 /// The process id of the agent already listening on `path`, if one is:
 /// an error when whatever listens there does not say.
 pub fn running(path: &Path) -> Option<io::Result<u32>> {
-    let stream = std::os::unix::net::UnixStream::connect(path).ok()?;
+    let stream = tags::connect(path).ok()?;
     Some(tags::agent_pid(stream))
 }
 
@@ -884,6 +1242,7 @@ mod tests {
         assert!(!peer_allowed(1000, 0));
     }
 
+    #[cfg(unix)]
     #[test]
     fn socket_left_by_a_finished_agent_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -895,6 +1254,7 @@ mod tests {
         drop(listener);
     }
 
+    #[cfg(unix)]
     #[test]
     fn file_in_the_way_of_the_socket_is_refused_and_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -906,6 +1266,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
     }
 
+    #[cfg(unix)]
     #[test]
     fn link_in_the_way_of_the_socket_is_refused_and_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -920,6 +1281,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "not a socket");
     }
 
+    #[cfg(unix)]
     #[test]
     fn agent_removes_its_own_socket_file_and_no_other() {
         let dir = tempfile::tempdir().unwrap();
@@ -939,5 +1301,56 @@ mod tests {
         second_file.remove(&path);
         assert!(!path.exists());
         drop((first, second));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn windows_named_pipe_binds_and_reports_running_agent() {
+        use crate::token::{Attendant, KeyInfo, Token, TokenError};
+
+        struct EmptyToken;
+        impl Token for EmptyToken {
+            fn keys(&self) -> Result<Vec<KeyInfo>, TokenError> {
+                Ok(Vec::new())
+            }
+            fn sign(
+                &self,
+                _key: &KeyData,
+                _data: &[u8],
+                _flags: u32,
+                _attendant: &mut dyn Attendant,
+            ) -> Result<Signature, TokenError> {
+                Err(TokenError::UnknownKey)
+            }
+        }
+
+        let pipe = PathBuf::from(format!(r"\\.\pipe\yubihelper-test-{}", std::process::id()));
+        let listener = bind(&pipe).expect("named pipe binds");
+        let agent = Agent::new(
+            Arc::new(EmptyToken),
+            Settings {
+                refuse: Vec::new(),
+                dialog: None,
+                pin: PinEntry::builtin(),
+                touch_delay: Duration::ZERO,
+                known_hosts: Vec::new(),
+                certificates: Vec::new(),
+                resolve_with_ssh: false,
+                lang: Lang::En,
+            },
+        );
+        let server = tokio::spawn(agent.serve(listener));
+        let pid = tokio::task::spawn_blocking({
+            let pipe = pipe.clone();
+            move || running(&pipe)
+        })
+        .await
+        .unwrap()
+        .expect("agent is running")
+        .expect("agent reports pid");
+        assert_eq!(pid, std::process::id());
+        // A second bind on the same pipe is refused.
+        assert_eq!(bind(&pipe).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        server.abort();
     }
 }

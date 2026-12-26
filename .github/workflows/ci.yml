@@ -120,10 +120,44 @@ jobs:
           path: dist-bin/
           if-no-files-found: error
 
+  windows:
+    name: Test and build on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$env:RUST_VERSION" --profile minimal --component clippy
+          rustup default "$env:RUST_VERSION"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path dist-bin | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/yubihelper.exe dist-bin/yubihelper-x86_64-windows.exe
+          dist-bin/yubihelper-x86_64-windows.exe --version
+          $hash = (Get-FileHash -Algorithm SHA256 dist-bin/yubihelper-x86_64-windows.exe).Hash.ToLowerInvariant()
+          "$hash  yubihelper-x86_64-windows.exe" | Out-File -Encoding ascii -NoNewline dist-bin/yubihelper-x86_64-windows.exe.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: yubihelper-x86_64-windows
+          path: dist-bin/
+          if-no-files-found: error
+
   release:
     name: Publish the release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, build, macos]
+    needs: [test, build, macos, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

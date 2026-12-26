@@ -11,31 +11,51 @@ use std::time::Duration;
 pub enum Shell {
     Sh,
     Csh,
+    PowerShell,
 }
 
 impl Shell {
     /// As `ssh-agent` chooses: csh syntax when `$SHELL` looks like a csh.
+    /// On Windows without `$SHELL`, PowerShell syntax is printed.
     pub fn detect(shell: Option<&OsStr>) -> Self {
         match shell.and_then(OsStr::to_str) {
             Some(shell) if shell.ends_with("csh") => Self::Csh,
-            _ => Self::Sh,
+            Some(_) => Self::Sh,
+            #[cfg(windows)]
+            None => Self::PowerShell,
+            #[cfg(not(windows))]
+            None => Self::Sh,
         }
     }
 
     /// Commands that make a shell use the agent.
     pub fn start_commands(self, socket: &Path, pid: u32) -> String {
-        let socket = quote(&socket.to_string_lossy());
+        let raw = socket.to_string_lossy();
         match self {
-            Self::Sh => format!(
-                "SSH_AUTH_SOCK={socket}; export SSH_AUTH_SOCK;\n\
-                 SSH_AGENT_PID={pid}; export SSH_AGENT_PID;\n\
-                 echo Agent pid {pid};\n"
-            ),
-            Self::Csh => format!(
-                "setenv SSH_AUTH_SOCK {socket};\n\
-                 setenv SSH_AGENT_PID {pid};\n\
-                 echo Agent pid {pid};\n"
-            ),
+            Self::Sh => {
+                let socket = quote(&raw);
+                format!(
+                    "SSH_AUTH_SOCK={socket}; export SSH_AUTH_SOCK;\n\
+                     SSH_AGENT_PID={pid}; export SSH_AGENT_PID;\n\
+                     echo Agent pid {pid};\n"
+                )
+            }
+            Self::Csh => {
+                let socket = quote(&raw);
+                format!(
+                    "setenv SSH_AUTH_SOCK {socket};\n\
+                     setenv SSH_AGENT_PID {pid};\n\
+                     echo Agent pid {pid};\n"
+                )
+            }
+            Self::PowerShell => {
+                let socket = quote_powershell(&raw);
+                format!(
+                    "$env:SSH_AUTH_SOCK = {socket};\n\
+                     $env:SSH_AGENT_PID = '{pid}';\n\
+                     Write-Output \"Agent pid {pid}\";\n"
+                )
+            }
         }
     }
 
@@ -48,6 +68,11 @@ impl Shell {
             Self::Csh => format!(
                 "unsetenv SSH_AUTH_SOCK;\nunsetenv SSH_AGENT_PID;\necho Agent pid {pid} killed;\n"
             ),
+            Self::PowerShell => format!(
+                "Remove-Item Env:SSH_AUTH_SOCK -ErrorAction SilentlyContinue;\n\
+                 Remove-Item Env:SSH_AGENT_PID -ErrorAction SilentlyContinue;\n\
+                 Write-Output \"Agent pid {pid} killed\";\n"
+            ),
         }
     }
 }
@@ -59,6 +84,10 @@ fn quote(text: &str) -> String {
         return text.to_owned();
     }
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn quote_powershell(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
 }
 
 /// A time span as `ssh-agent -t` takes it: seconds, or numbers with the
@@ -99,12 +128,14 @@ pub fn parse_life(text: &str) -> Result<Duration, String> {
 }
 
 /// Which side of a fork this is.
+#[cfg(unix)]
 pub enum Fork {
     Parent { child: u32 },
     Child,
 }
 
 /// Splits the process in two. Only for a process with a single thread.
+#[cfg(unix)]
 pub fn fork() -> io::Result<Fork> {
     // SAFETY: the caller has not started any threads, so the child is a
     // complete copy of the process.
@@ -120,6 +151,7 @@ pub fn fork() -> io::Result<Fork> {
 /// Leaves the terminal and the session of whoever started the process, and
 /// lets go of its standard streams: a shell reading the output of the start
 /// command must not wait for the agent to exit.
+#[cfg(unix)]
 pub fn detach() -> io::Result<()> {
     // SAFETY: plain system calls on descriptors this process owns.
     unsafe {
@@ -144,18 +176,46 @@ pub fn detach() -> io::Result<()> {
 
 /// Asks the process to stop.
 pub fn terminate(pid: u32) -> io::Result<()> {
-    let pid = libc::pid_t::try_from(pid)
-        .ok()
-        .filter(|&pid| pid > 0)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a process id"))?;
-    // SAFETY: sends a signal, nothing else.
-    match unsafe { libc::kill(pid, libc::SIGTERM) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&pid| pid > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a process id"))?;
+        // SAFETY: sends a signal, nothing else.
+        match unsafe { libc::kill(pid, libc::SIGTERM) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        if pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a process id",
+            ));
+        }
+        // SAFETY: standard Win32 handle open/terminate/close sequence.
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let ok = TerminateProcess(handle, 0);
+            let err = io::Error::last_os_error();
+            CloseHandle(handle);
+            if ok != 0 { Ok(()) } else { Err(err) }
+        }
     }
 }
 
 /// The process that started this one, while it is alive.
+#[cfg(unix)]
 pub fn parent() -> u32 {
     std::os::unix::process::parent_id()
 }
@@ -203,11 +263,31 @@ mod tests {
     }
 
     #[test]
+    fn powershell_commands_set_and_remove_environment_variables() {
+        let pipe = Path::new(r"\\.\pipe\yubihelper-agent");
+        assert_eq!(
+            Shell::PowerShell.start_commands(pipe, 4242),
+            "$env:SSH_AUTH_SOCK = '\\\\.\\pipe\\yubihelper-agent';\n\
+             $env:SSH_AGENT_PID = '4242';\n\
+             Write-Output \"Agent pid 4242\";\n"
+        );
+        assert_eq!(
+            Shell::PowerShell.kill_commands(4242),
+            "Remove-Item Env:SSH_AUTH_SOCK -ErrorAction SilentlyContinue;\n\
+             Remove-Item Env:SSH_AGENT_PID -ErrorAction SilentlyContinue;\n\
+             Write-Output \"Agent pid 4242 killed\";\n"
+        );
+    }
+
+    #[test]
     fn shell_syntax_follows_the_login_shell() {
         assert_eq!(Shell::detect(Some(OsStr::new("/bin/tcsh"))), Shell::Csh);
         assert_eq!(Shell::detect(Some(OsStr::new("/bin/csh"))), Shell::Csh);
         assert_eq!(Shell::detect(Some(OsStr::new("/bin/bash"))), Shell::Sh);
+        #[cfg(unix)]
         assert_eq!(Shell::detect(None), Shell::Sh);
+        #[cfg(windows)]
+        assert_eq!(Shell::detect(None), Shell::PowerShell);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use ssh_key::Signature;
 use ssh_key::public::KeyData;
 
 const CERT_SUFFIX: &str = "-cert-v01@openssh.com";
+const CERT_TYPE_USER: u32 = 1;
 const CERT_TYPE_HOST: u32 = 2;
 
 #[derive(Clone, Debug)]
@@ -36,67 +37,101 @@ pub fn is_certificate_algorithm(algorithm: &str) -> bool {
     algorithm.ends_with(CERT_SUFFIX)
 }
 
+/// Extracts the certified public key from the wire encoding of an OpenSSH user
+/// certificate. Used as a fallback when `ssh_key::Certificate` cannot decode
+/// the certificate (for example, a valid-forever certificate with
+/// `valid_before == u64::MAX`).
+pub fn user_cert_public_key(blob: &[u8]) -> Option<KeyData> {
+    let parsed = parse_certificate(blob)?;
+    (parsed.cert_type == CERT_TYPE_USER).then_some(parsed.public_key)
+}
+
+struct ParsedCertificate {
+    public_key: KeyData,
+    cert_type: u32,
+    principals: Vec<String>,
+    valid_after: u64,
+    valid_before: u64,
+    has_critical_options: bool,
+    authority: KeyData,
+    signature_is_valid: bool,
+}
+
+fn parse_certificate(blob: &[u8]) -> Option<ParsedCertificate> {
+    let reader = &mut &blob[..];
+    let algorithm = String::decode(reader).ok()?;
+    let plain_algorithm = algorithm.strip_suffix(CERT_SUFFIX)?;
+    let _nonce = Vec::<u8>::decode(reader).ok()?;
+
+    // The public key follows as the bare fields of its type; every field
+    // of the types below is a length-prefixed string on the wire.
+    let key_fields = match plain_algorithm {
+        "ssh-ed25519" => 1,
+        "ssh-rsa" => 2,
+        name if name.starts_with("ecdsa-sha2-") => 2,
+        _ => return None,
+    };
+    let mut key_blob = Vec::new();
+    plain_algorithm.encode(&mut key_blob).ok()?;
+    for _ in 0..key_fields {
+        Vec::<u8>::decode(reader).ok()?.encode(&mut key_blob).ok()?;
+    }
+    let public_key = decode_key(&key_blob)?;
+
+    let _serial = u64::decode(reader).ok()?;
+    let cert_type = u32::decode(reader).ok()?;
+    let _key_id = Vec::<u8>::decode(reader).ok()?;
+    let principals = {
+        let packed = Vec::<u8>::decode(reader).ok()?;
+        let packed = &mut &packed[..];
+        let mut names = Vec::new();
+        while !packed.is_empty() {
+            names.push(String::decode(packed).ok()?);
+        }
+        names
+    };
+    let valid_after = u64::decode(reader).ok()?;
+    let valid_before = u64::decode(reader).ok()?;
+    let critical_options = Vec::<u8>::decode(reader).ok()?;
+    let _extensions = Vec::<u8>::decode(reader).ok()?;
+    let _reserved = Vec::<u8>::decode(reader).ok()?;
+    let authority = decode_key(&Vec::<u8>::decode(reader).ok()?)?;
+
+    // The authority signs everything that precedes the signature.
+    let signed = &blob[..blob.len() - reader.len()];
+    let signature = Vec::<u8>::decode(reader).ok()?;
+    if !reader.is_empty() {
+        return None;
+    }
+    let signature_is_valid = Signature::try_from(signature.as_slice())
+        .is_ok_and(|signature| authority.verify(signed, &signature).is_ok());
+
+    Some(ParsedCertificate {
+        public_key,
+        cert_type,
+        principals,
+        valid_after,
+        valid_before,
+        has_critical_options: !critical_options.is_empty(),
+        authority,
+        signature_is_valid,
+    })
+}
+
 impl HostCertificate {
     /// Parses the wire encoding of a certificate; `None` if it is malformed
     /// or of a key type this code does not know.
     pub fn decode(blob: &[u8]) -> Option<Self> {
-        let reader = &mut &blob[..];
-        let algorithm = String::decode(reader).ok()?;
-        let plain_algorithm = algorithm.strip_suffix(CERT_SUFFIX)?;
-        let _nonce = Vec::<u8>::decode(reader).ok()?;
-
-        // The public key follows as the bare fields of its type; every field
-        // of the types below is a length-prefixed string on the wire.
-        let key_fields = match plain_algorithm {
-            "ssh-ed25519" => 1,
-            "ssh-rsa" => 2,
-            name if name.starts_with("ecdsa-sha2-") => 2,
-            _ => return None,
-        };
-        let mut key_blob = Vec::new();
-        plain_algorithm.encode(&mut key_blob).ok()?;
-        for _ in 0..key_fields {
-            Vec::<u8>::decode(reader).ok()?.encode(&mut key_blob).ok()?;
-        }
-        let public_key = decode_key(&key_blob)?;
-
-        let _serial = u64::decode(reader).ok()?;
-        let cert_type = u32::decode(reader).ok()?;
-        let _key_id = Vec::<u8>::decode(reader).ok()?;
-        let principals = {
-            let packed = Vec::<u8>::decode(reader).ok()?;
-            let packed = &mut &packed[..];
-            let mut names = Vec::new();
-            while !packed.is_empty() {
-                names.push(String::decode(packed).ok()?);
-            }
-            names
-        };
-        let valid_after = u64::decode(reader).ok()?;
-        let valid_before = u64::decode(reader).ok()?;
-        let critical_options = Vec::<u8>::decode(reader).ok()?;
-        let _extensions = Vec::<u8>::decode(reader).ok()?;
-        let _reserved = Vec::<u8>::decode(reader).ok()?;
-        let authority = decode_key(&Vec::<u8>::decode(reader).ok()?)?;
-
-        // The authority signs everything that precedes the signature.
-        let signed = &blob[..blob.len() - reader.len()];
-        let signature = Vec::<u8>::decode(reader).ok()?;
-        if !reader.is_empty() {
-            return None;
-        }
-        let signature_is_valid = Signature::try_from(signature.as_slice())
-            .is_ok_and(|signature| authority.verify(signed, &signature).is_ok());
-
+        let parsed = parse_certificate(blob)?;
         Some(Self {
-            public_key,
-            principals,
-            authority,
-            is_host_certificate: cert_type == CERT_TYPE_HOST,
-            valid_after,
-            valid_before,
-            has_critical_options: !critical_options.is_empty(),
-            signature_is_valid,
+            public_key: parsed.public_key,
+            principals: parsed.principals,
+            authority: parsed.authority,
+            is_host_certificate: parsed.cert_type == CERT_TYPE_HOST,
+            valid_after: parsed.valid_after,
+            valid_before: parsed.valid_before,
+            has_critical_options: parsed.has_critical_options,
+            signature_is_valid: parsed.signature_is_valid,
         })
     }
 
@@ -215,6 +250,20 @@ mod tests {
 
         let user = issue(dir.path(), "ed25519", &[]);
         assert!(!HostCertificate::decode(&user).unwrap().is_valid());
+    }
+
+    #[test]
+    fn user_certificate_public_key_is_extracted_and_host_certificates_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = issue(dir.path(), "ecdsa", &[]);
+        assert_eq!(
+            user_cert_public_key(&user),
+            Some(public_key(dir.path(), "host.pub"))
+        );
+
+        let host = issue(dir.path(), "ecdsa", &["-h"]);
+        assert_eq!(user_cert_public_key(&host), None);
+        assert_eq!(user_cert_public_key(b"junk"), None);
     }
 
     /// `ssh` refuses a host certificate that carries any critical option.

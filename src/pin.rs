@@ -136,16 +136,21 @@ fn ask_program(
 ) -> Result<Pin, TokenError> {
     let failed = |what: &str| TokenError::Device(format!("PIN dialog: {what}"));
     let (program, args) = command.split_first().ok_or_else(|| failed("no command"))?;
-    let mut child = Command::new(program)
+    let mut process = Command::new(program);
+    process
         .args(args)
         .env("YKH_TITLE", &text.title)
         .env("YKH_TEXT", &text.body)
         .env("YKH_MARK", text.mark.as_deref().unwrap_or_default())
         .env("YKH_LANG", text.lang.code())
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| failed(&e.to_string()))?;
+        .stdout(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        process.creation_flags(platform::CREATE_NO_WINDOW);
+    }
+    let mut child = process.spawn().map_err(|e| failed(&e.to_string()))?;
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {

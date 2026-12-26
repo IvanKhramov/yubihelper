@@ -1,5 +1,6 @@
 //! The agent against real OpenSSH clients, with a software token instead of
 //! the YubiKey and a script instead of the dialog.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -138,6 +139,27 @@ impl Harness {
         refuse: Vec<Refuse>,
         with_dialog: bool,
     ) -> Self {
+        Self::start_full(
+            pin_wait,
+            touch,
+            touch_wait,
+            behaviour,
+            refuse,
+            with_dialog,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn start_full(
+        pin_wait: Duration,
+        touch: TouchPolicy,
+        touch_wait: Duration,
+        behaviour: DialogBehaviour,
+        refuse: Vec<Refuse>,
+        with_dialog: bool,
+        certificate_names: Vec<&str>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
 
@@ -185,6 +207,7 @@ impl Harness {
         std::fs::set_permissions(path("pin-dialog"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
 
+        let certificates = certificate_names.into_iter().map(&path).collect();
         let settings = Settings {
             refuse,
             dialog: Dialog::new(vec![path("dialog").to_string_lossy().into_owned()])
@@ -192,6 +215,7 @@ impl Harness {
             pin: PinEntry::Program(vec![path("pin-dialog").to_string_lossy().into_owned()]),
             touch_delay: Duration::from_millis(100),
             known_hosts: vec![path("known_hosts")],
+            certificates,
             resolve_with_ssh: false,
             // The texts these tests look for are the Russian ones.
             lang: Lang::Ru,
@@ -1791,4 +1815,184 @@ async fn cancelled_pin_dialog_refuses_the_request_without_a_touch_dialog() {
     assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
     assert!(harness.token.pins.lock().unwrap().is_empty());
     assert!(harness.dialogs().is_empty());
+}
+
+/// Starts a throwaway `sshd` that accepts only user certificates signed by `user_ca.pub`
+/// (not raw keys in `authorized_keys`).
+async fn start_user_ca_server(harness: &Harness) -> Option<(Server, PathBuf)> {
+    let sshd = Path::new("/usr/sbin/sshd");
+    if !sshd.exists() {
+        eprintln!("SKIPPED: {} is not installed", sshd.display());
+        return None;
+    }
+    let dir = harness.dir.path().display();
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(harness.path("host_key")))
+    .await
+    .unwrap();
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(harness.path("user_ca")))
+    .await
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::fs::write(harness.path("authorized_keys"), "").unwrap();
+    std::fs::write(
+        harness.path("sshd_config"),
+        format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {dir}/host_key\n\
+             AuthorizedKeysFile {dir}/authorized_keys\n\
+             TrustedUserCAKeys {dir}/user_ca.pub\n\
+             StrictModes no\nUsePAM no\nPidFile {dir}/sshd.pid\n\
+             PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        harness.path("ssh_config"),
+        format!(
+            "Host *\n  IdentityAgent {}\n  UserKnownHostsFile {dir}/known_hosts\n\
+             \x20 GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking accept-new\n\
+             \x20 HashKnownHosts yes\n  BatchMode yes\n  PreferredAuthentications publickey\n\
+             \x20 IdentityFile none\n  LogLevel ERROR\n",
+            harness.socket.display()
+        ),
+    )
+    .unwrap();
+    let process = Command::new(sshd)
+        .args(["-D", "-e", "-f"])
+        .arg(harness.path("sshd_config"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let address = format!("127.0.0.1:{port}");
+    eventually("sshd accepts connections", || {
+        std::net::TcpStream::connect(&address).is_ok()
+    })
+    .await;
+    Some((
+        Server {
+            port,
+            _process: process,
+        },
+        harness.path("user_ca"),
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_with_user_certificate_via_certificate_file_succeeds() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let Some((server, ca)) = start_user_ca_server(&harness).await else {
+        return;
+    };
+    let user = current_user();
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-s"])
+        .arg(&ca)
+        .args(["-I", "test-user", "-n", &user, "-V", "-1m:+1h"])
+        .arg(harness.path("key.pub")))
+    .await
+    .expect("issuing user certificate");
+
+    let port = server.port.to_string();
+    let output = run(harness.command("ssh").args([
+        "-F",
+        "ssh_config",
+        "-o",
+        &format!("CertificateFile={}", harness.path("key-cert.pub").display()),
+        "-p",
+        &port,
+        "localhost",
+        "echo",
+        "cert-ok",
+    ]))
+    .await
+    .expect("login with CertificateFile succeeds");
+    assert!(output.contains("cert-ok"), "{output}");
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1);
+    assert!(
+        dialogs[0]
+            .1
+            .contains(&format!("Куда: {user}@[localhost]:{port}")),
+        "{}",
+        dialogs[0].1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_user_certificates_are_offered_and_expired_ones_skipped() {
+    let harness = Harness::start_full(
+        Duration::ZERO,
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+        vec![Refuse::NoDialog],
+        true,
+        vec!["key-cert.pub", "expired-cert.pub", "missing-cert.pub"],
+    )
+    .await;
+    let Some((server, ca)) = start_user_ca_server(&harness).await else {
+        return;
+    };
+    let user = current_user();
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-s"])
+        .arg(&ca)
+        .args(["-I", "live-user", "-n", &user, "-V", "-1m:+1h"])
+        .arg(harness.path("key.pub")))
+    .await
+    .expect("issuing live certificate");
+
+    // Issue an expired certificate for the same key into `expired-cert.pub`.
+    std::fs::copy(harness.path("key.pub"), harness.path("expired.pub")).unwrap();
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-s"])
+        .arg(&ca)
+        .args(["-I", "old-user", "-n", &user, "-V", "20200101:20200102"])
+        .arg(harness.path("expired.pub")))
+    .await
+    .expect("issuing expired certificate");
+
+    let listed = run(harness.command("ssh-add").arg("-L")).await.unwrap();
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "live cert and plain key only (expired/missing skipped): {listed}"
+    );
+    assert!(
+        lines[0].starts_with("ssh-ed25519-cert-v01@openssh.com "),
+        "{listed}"
+    );
+    assert!(lines[1].starts_with("ssh-ed25519 "), "{listed}");
+
+    // Login succeeds without `CertificateFile` because the agent offers the cert.
+    let port = server.port.to_string();
+    let output = run(harness.command("ssh").args([
+        "-F",
+        "ssh_config",
+        "-p",
+        &port,
+        "localhost",
+        "echo",
+        "agent-cert-ok",
+    ]))
+    .await
+    .expect("login with agent-offered certificate succeeds");
+    assert!(output.contains("agent-cert-ok"), "{output}");
 }

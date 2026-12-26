@@ -60,6 +60,74 @@ another tool. A remembered PIN that is no longer right costs one PIN retry.
 A PIN typed for a signature that is still waiting for the touch at that
 moment is not remembered either.
 
+## Windows and WSL2
+
+On Windows the agent listens on the named pipe `\\.\pipe\yubihelper-agent` by
+default (restricted by a protected DACL to the current user and LocalSystem,
+with remote SMB clients rejected).
+
+Start the agent in the background from PowerShell (add to `$PROFILE`, or run
+`yubihelper.exe agent` at login via Task Scheduler / Startup):
+
+```powershell
+yubihelper.exe agent | Out-String | Invoke-Expression
+```
+
+Point Windows OpenSSH at it in `%USERPROFILE%\.ssh\config`:
+
+```
+Host *
+    IdentityAgent //./pipe/yubihelper-agent
+```
+
+To use the same Windows agent from **WSL2** while keeping the YubiKey
+available to Windows (browsers, Passkeys, Windows SSH):
+
+1. Install `npiperelay` on Windows (`winget install albertony.npiperelay` or
+   `scoop install npiperelay`) and `socat` in WSL (`sudo apt install socat`).
+2. Add the bridge to `~/.bashrc` or `~/.zshrc` in WSL:
+
+```sh
+export SSH_AUTH_SOCK="${XDG_RUNTIME_DIR:-$HOME/.yubihelper}/yubihelper/agent.sock"
+mkdir -p "$(dirname "$SSH_AUTH_SOCK")"
+if ! ss -a | grep -q "$SSH_AUTH_SOCK"; then
+    rm -f "$SSH_AUTH_SOCK"
+    setsid socat "UNIX-LISTEN:${SSH_AUTH_SOCK},fork,mode=0600" \
+        "EXEC:npiperelay.exe -ei -s //./pipe/yubihelper-agent,nofork" >/dev/null 2>&1 &
+fi
+```
+
+3. Add your WSL `known_hosts` (and any user certificates) to
+   `%USERPROFILE%\.config\yubihelper\config.toml` so the Windows touch dialog
+   resolves host names from WSL logins too:
+
+```toml
+certificates = [
+    "~/.ssh/id_piv-cert.pub",
+    "//wsl.localhost/Ubuntu/home/<user>/.ssh/id_piv-cert.pub",
+]
+
+[hosts]
+known_hosts = [
+    "~/.ssh/known_hosts",
+    "//wsl.localhost/Ubuntu/home/<user>/.ssh/known_hosts",
+]
+```
+
+## SSH user certificates
+
+`yubihelper` signs requests for OpenSSH user certificates whose underlying
+public key lives in a PIV slot on the YubiKey:
+
+- **With `CertificateFile` in `~/.ssh/config`:** no extra agent configuration
+  is required; `ssh` pairs the local `*-cert.pub` file with the YubiKey key
+  and `yubihelper` signs it after showing the touch dialog.
+- **Offered directly by the agent (`certificates` in `config.toml`):** list
+  one or more `*-cert.pub` paths. The files are read on each key listing so
+  short-lived certificates issued by a CA (such as HashiCorp Vault) are picked
+  up immediately without restarting the agent; missing, expired or unrelated
+  certificates are skipped.
+
 ## Marks: which `ssh` is the dialog for
 
 A dialog appears a moment after `ssh` is started, and so would the dialog of
@@ -118,6 +186,7 @@ a native speaker.
 socket = "~/.yubihelper/agent.sock"
 serial = 12345678        # which YubiKey, when several are connected
 slots = ["9a"]           # the keys to offer; default: every slot that has a certificate
+certificates = ["~/.ssh/id_piv-cert.pub"] # optional OpenSSH user certificate files
 pin_cache_ttl = "8h"     # since the PIN was typed: seconds, a span, or "forever" (until exit or `ssh-add -D`); default "8h"; 0: ask every time
 
 [dialog]
@@ -163,7 +232,6 @@ failed: no dialog is wanted, and none is required.
 - RSA 1024/2048 and ECDSA P-256/P-384 keys. RSA 3072/4096 and Ed25519 are not
   supported by the `yubikey` crate this is built on.
 - RSA signatures are `rsa-sha2-256` and `rsa-sha2-512` only, no SHA-1.
-- SSH user certificates are not offered.
 - YubiKey 5 or newer: the serial number is read with a command older
   firmware does not have.
 - The built-in dialogs are ordinary windows. Unlike `pinentry-gnome3`, whose
@@ -173,10 +241,9 @@ failed: no dialog is wanted, and none is required.
   nowhere else. The window is created with the size its text needs, and the buttons stay at its bottom edge whatever
   size the window system gives it. They have no frame of the window system: the
   title bar is drawn by the dialog and has only a close button.
-- Emoji are in colour when the system has the Noto Color Emoji font, otherwise
-  in one colour from the font that comes with the program.
-- Linux is what it is used on daily. On macOS it was tried by hand with a
-  YubiKey and works, and the test suite passes in GitHub Actions, except
-  `tests/cli.rs` and `tests/process.rs`, which are for Linux only. The socket
-  there is `~/.yubihelper/agent.sock`, and the process is not protected from
-  being traced by the same user.
+- Emoji are in colour when the system has the Noto Color Emoji (Linux), Apple
+  Color Emoji (macOS) or Segoe UI Emoji (Windows) font, otherwise in one
+  colour from the font that comes with the program.
+- On macOS the socket is `~/.yubihelper/agent.sock`, and on Windows the named
+  pipe is `\\.\pipe\yubihelper-agent`. Process memory protection against
+  same-user tracing (`PR_SET_DUMPABLE`) is Linux-only.

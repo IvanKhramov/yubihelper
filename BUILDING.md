@@ -50,6 +50,13 @@ way for both architectures and joins them into `yubihelper-universal-macos`
 (macOS 11 or newer). The Docker build above cannot do it: zig compiles the
 program for macOS but cannot link it without the macOS SDK.
 
+## Windows
+
+On Windows (MSVC toolchain), `cargo build --release` builds `yubihelper.exe`
+directly: WinSCard (`winscard.dll`) is part of Windows and needs no extra
+system libraries. GitHub Actions tests and builds `yubihelper-x86_64-windows.exe`
+on `windows-latest`.
+
 ## Tests
 
 ```sh
