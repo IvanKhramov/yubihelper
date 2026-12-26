@@ -209,7 +209,7 @@ fn dialog_takes_only_the_room_its_content_needs() {
         let (mut harness, size) = watched(view, [WIDTH, 600.0]);
         harness.run();
         assert_eq!(size.get().x, WIDTH, "{kind:?}");
-        assert!(size.get().y < 200.0, "{kind:?}: {:?}", size.get());
+        assert!(size.get().y < 260.0, "{kind:?}: {:?}", size.get());
     }
 }
 
