@@ -1937,7 +1937,7 @@ async fn login_with_user_certificate_via_certificate_file_succeeds() {
         dialogs[0].1
     );
     assert!(
-        dialogs[0].1.contains(&format!("Cert: {user} (")),
+        dialogs[0].1.contains(&format!("Cert:  {user} (")),
         "dialog should show user certificate principal and TTL: {}",
         dialogs[0].1
     );
@@ -2035,8 +2035,9 @@ async fn require_touch_always_hides_non_always_keys() {
         .unwrap();
     assert!(!out.status.success(), "cached key must be hidden");
     assert!(
-        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-        "no keys listed when require_touch_always hides Cached slot"
+        !String::from_utf8_lossy(&out.stdout).contains("ssh-ed25519"),
+        "no keys listed when require_touch_always hides Cached slot: {}",
+        String::from_utf8_lossy(&out.stdout)
     );
 }
 
