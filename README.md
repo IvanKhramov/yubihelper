@@ -4,22 +4,23 @@ An SSH agent for keys in the PIV applet of a YubiKey. When a signature needs a
 touch, it shows a dialog that says who is asking and where the login goes:
 
 ```
-Коснись ключа, чтобы разрешить подпись.
-На касание около 14 с. После «Отмены» ключ занят, пока это время не выйдет.
+Touch the key to allow the signature.
+About 14 s to touch. After "Cancel" the key stays busy until that time runs out.
 
-Кто:  ssh db (pid 41202)
-      ← bash (pid 40977)
-Куда: root@db.example.com
-      host key SHA256:… есть в known_hosts
-Ключ: YubiKey #12345678 PIV 9a (SHA256:…)
+Who:   ssh db (pid 41202)
+       ← bash (pid 40977)
+Where: root@db.example.com
+       host key SHA256:… is in known_hosts
+Key:   YubiKey #12345678 PIV 9a (SHA256:…)
 ```
 
 Touching the key approves the request and the dialog disappears by itself. The
-only button is "Отмена". There is nothing to click to approve: a click can be
+only button is "Cancel". There is nothing to click to approve: a click can be
 made by malware, a touch cannot.
 
 The dialogs, this one and the one that asks for the PIN, are drawn by the
-program itself: nothing else has to be installed to show them.
+program itself: nothing else has to be installed to show them. They speak
+English, Russian and Finnish, see [Languages](#languages).
 
 It replaces `ssh-add -c -s libykcs11.so`, where every signature takes a click
 in askpass and then a touch, twice for a login through a jump host.
@@ -28,8 +29,8 @@ in askpass and then a touch, twice for a login through a jump host.
 
 - The agent talks to the PIV applet directly over PC/SC. `ssh-agent` and
   `libykcs11` are not involved.
-- "Кто" is the process on the other end of the agent socket and its parents.
-- "Куда" comes from the data being signed and from the `session-bind@openssh.com`
+- "Who" is the process on the other end of the agent socket and its parents.
+- "Where" comes from the data being signed and from the `session-bind@openssh.com`
   message, not from the command line: the signature is only valid for that
   user and that server. The server is named by looking its host key up in
   `known_hosts`; with `HashKnownHosts yes` the names from the command line and
@@ -59,7 +60,12 @@ not touch it: something is using the key behind the agent's back.
 Every push to `main` is built by GitHub Actions; a tag `v*` publishes the
 binary on the [releases page](https://github.com/lazovskiy/yubihelper/releases)
 as `yubihelper-x86_64-linux` with its sha256. It is the Docker build described
-below: glibc 2.17 or newer, `libpcsclite` inside.
+below: glibc 2.17 or newer, `libpcsclite` inside. Between releases the same
+file is the artifact of the latest run of the `CI` workflow.
+
+```sh
+install -Dm755 yubihelper-x86_64-linux ~/.local/bin/yubihelper
+```
 
 ## Build
 
@@ -137,7 +143,9 @@ which then stays when the command ends. With `-D` or `-d` a second agent is
 an error, as is a socket some other program listens on. In the background the
 log goes nowhere; run with `-D` or `-d` to read it.
 
-As a service of the graphical session (the unit runs `agent -D`):
+As a service of the graphical session (the unit runs `agent -D` and expects
+the binary in `~/.cargo/bin`, where `cargo install` puts it; change
+`ExecStart` if it is elsewhere):
 
 ```sh
 install -Dm644 dist/yubihelper.service ~/.config/systemd/user/yubihelper.service
@@ -176,8 +184,8 @@ yubihelper: 🐢 🍌 🔑  db.example.com
 ```
 
 - The agent picks the emoji at random and remembers them for the process that
-  ran the command. A request from any other process gets other emoji or, once
-  marks are in use, the line "Метка: нет".
+  ran the command. A request from a process that did not ask for a mark
+  shows, once marks are in use, a line saying that there is no mark.
 - Through a jump host there are two `ssh` processes, two marks and two
   dialogs; the host name after the mark tells which is which.
 - Nothing is printed when the output is not a terminal (`git`, `scp` in a
@@ -204,7 +212,8 @@ An agent started with `eval $(yubihelper agent)` takes the language of
 that terminal and keeps it; a running agent does not follow the terminals of
 the `ssh` commands that use it. Log messages and errors on the command line
 are always in English. A dialog program of your own gets the language of the
-text in `YKH_LANG` (`en`, `ru`, `fi`).
+text in `YKH_LANG` (`en`, `ru`, `fi`). The Finnish text has not been read by
+a native speaker.
 
 ## Configuration
 
@@ -217,11 +226,9 @@ slots = ["9a"]           # default: every slot that has a certificate
 pin_cache_ttl = 3600     # seconds since the PIN was typed; absent: until exit or `ssh-add -D`; 0: ask every time
 
 [dialog]
-# Default: the built-in dialog. Another program can be used instead. It must
-# stay alive while the dialog is shown and exit by itself only when the user
-# dismisses it. {title} and {text} are substituted; the same values are in the
-# YKH_TITLE and YKH_TEXT environment variables, the mark in YKH_MARK.
-command = ["zenity", "--info", "--no-markup", "--title={title}", "--text={text}", "--ok-label=Отмена"]
+# The touch dialog. Default: the built-in one. Another program can be named
+# instead, see below. An empty list shows no dialog at all.
+command = ["my-touch-dialog", "--title={title}", "--text={text}"]
 pin = "builtin"          # or "pinentry": the system pinentry program
 touch_delay_ms = 250     # for keys with the "cached" touch policy
 
@@ -229,6 +236,14 @@ touch_delay_ms = 250     # for keys with the "cached" touch policy
 known_hosts = ["~/.ssh/known_hosts"]
 resolve_with_ssh = true  # run `ssh -G` to resolve aliases from ssh_config
 ```
+
+A program named in `dialog.command` is started when the key begins to wait
+for a touch and is killed when the wait is over. It must stay alive while it
+shows the dialog and exit by itself only when the user dismisses it: that is
+taken as "cancel". `{title}` and `{text}` in its arguments are replaced; the
+same values are in the environment as `YKH_TITLE` and `YKH_TEXT`, with the
+mark in `YKH_MARK` and the language of the text in `YKH_LANG`. If the program
+cannot be started, the signature goes on without a dialog and the log says so.
 
 ## Cancelling a touch wait
 
@@ -267,8 +282,8 @@ are harmless and stay in `probe` for checking another key or firmware.
 - The built-in dialogs are ordinary windows. Unlike `pinentry-gnome3`, whose
   prompt belongs to the desktop shell, another program can imitate or cover
   them. Set `pin = "pinentry"` to have the PIN asked that way.
-- The dialogs are checked in a real window on X11 only. The window is created
-  with the size its text needs, and the buttons stay at its bottom edge whatever
+- The dialogs were tried in a real window on X11 and on GNOME with Wayland,
+  nowhere else. The window is created with the size its text needs, and the buttons stay at its bottom edge whatever
   size the window system gives it. They have no frame of the window system: the
   title bar is drawn by the dialog and has only a close button.
 - Emoji are in colour when the system has the Noto Color Emoji font, otherwise
@@ -286,9 +301,12 @@ cargo test
 the dialog against the real `ssh`, `ssh-add`, `ssh-keygen` and a throwaway
 `sshd`, including the marks through `Match exec`. `tests/ui.rs` drives the
 built-in dialogs without a window; with `YKH_SNAPSHOT_DIR=<dir>` it also
-draws them to PNG files. `tests/process.rs` starts the real binary and checks what the kernel
-lets its parent do to it. `tests/cli.rs` starts it the way `ssh-agent` is
+draws them to PNG files. `tests/process.rs` starts the real binary and checks
+what the kernel lets its parent do to it. `tests/cli.rs` starts it the way `ssh-agent` is
 started: in the background, through `eval` in a shell, with `-k`, and around a
-command. The commands sent to the card are checked byte by
-byte against a scripted card in `src/token/card.rs`. Nothing in the test suite
-touches a YubiKey: the PC/SC connection and `probe` are only exercised by hand.
+command. The commands sent to the card are checked byte by byte against a
+scripted card in `src/token/card.rs`. Nothing in the test suite touches a
+YubiKey: the PC/SC connection and `probe` are only exercised by hand.
+
+The same suite, with `cargo fmt --check` and `cargo clippy`, runs in GitHub
+Actions on every push and pull request (`.github/workflows/ci.yml`).
