@@ -2,53 +2,28 @@
 
 use std::path::PathBuf;
 
-/// Label of the only button of the touch dialog.
-const CANCEL_LABEL: &str = "Отмена";
-
 /// Where the agent socket lives unless configured otherwise.
 pub fn default_socket_path() -> PathBuf {
     #[cfg(target_os = "linux")]
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime).join("yubikey-helper/agent.sock");
+        return PathBuf::from(runtime).join("yubihelper/agent.sock");
     }
-    home_dir().join(".yubikey-helper/agent.sock")
+    home_dir().join(".yubihelper/agent.sock")
 }
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
 
-/// Command that shows the touch dialog.
+/// Command line that runs a dialog of this program, see `ui`.
 ///
-/// The contract: the process stays alive while the dialog is on screen and
-/// exits on its own only when the user dismisses it. `{title}` and `{text}`
-/// are substituted in the arguments; the same values are also passed in the
-/// `YKH_TITLE` and `YKH_TEXT` environment variables.
-pub fn default_dialog_command() -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    let command = vec![
-        "osascript".to_string(),
-        "-e".to_string(),
-        // The text comes from the environment so that it cannot break out of
-        // the AppleScript string literal.
-        format!(
-            "display dialog (system attribute \"YKH_TEXT\") \
-             with title (system attribute \"YKH_TITLE\") \
-             buttons {{\"{CANCEL_LABEL}\"}} default button 1 with icon caution"
-        ),
-    ];
-    #[cfg(not(target_os = "macos"))]
-    let command = vec![
-        "zenity".to_string(),
-        "--info".to_string(),
-        // Command lines may contain `<` and `&`, which Pango markup would choke on.
-        "--no-markup".to_string(),
-        "--no-wrap".to_string(),
-        "--title={title}".to_string(),
-        "--text={text}".to_string(),
-        format!("--ok-label={CANCEL_LABEL}"),
-    ];
-    command
+/// The program is started by the path it runs from, not looked up by name:
+/// what is first in `PATH` is not for anyone else to decide.
+pub fn builtin_dialog(kind: &str) -> Vec<String> {
+    let program = std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "yubihelper".to_string());
+    vec![program, "dialog".to_string(), kind.to_string()]
 }
 
 /// Keeps the memory of this process, which may hold the PIN, away from core
@@ -70,4 +45,20 @@ pub fn protect_memory() -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Where the system keeps its colour emoji font, most likely place first.
+pub fn color_emoji_fonts() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &["/System/Library/Fonts/Apple Color Emoji.ttc"]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        &[
+            "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+            "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+            "/usr/share/fonts/google-noto-color-emoji-fonts/NotoColorEmoji.ttf",
+        ]
+    }
 }

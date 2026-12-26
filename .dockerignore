@@ -1,0 +1,5 @@
+# The build takes what the Dockerfile names; nothing local may leak into it.
+*
+!Cargo.toml
+!Cargo.lock
+!src

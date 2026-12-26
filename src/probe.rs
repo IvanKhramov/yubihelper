@@ -15,7 +15,9 @@ use anyhow::{Context, anyhow, bail};
 use yubikey::piv::{self, AlgorithmId, SlotId};
 use yubikey::{PinPolicy, Serial};
 
-use crate::pin::{self, Pin};
+use crate::i18n::Lang;
+use crate::pin::{Pin, PinEntry};
+use crate::prompt::Text;
 use crate::token::encoding::{self, SSH_AGENT_RSA_SHA2_256};
 use crate::token::piv::{open, parse_slot, read_slots, release, slot_name};
 
@@ -108,7 +110,7 @@ fn cancel_probe(
         })?;
     release(yubikey, false);
 
-    println!("== yubikey-helper probe cancel ==");
+    println!("== yubihelper probe cancel ==");
     println!("strategy:  {strategy:?}");
     println!("device:    YubiKey #{serial}, firmware {firmware}, reader {reader:?}");
     println!(
@@ -126,16 +128,21 @@ fn cancel_probe(
 
     let pin = match key.pin_policy {
         Some(PinPolicy::Never) => None,
-        _ => Some(pin::ask(
-            "PIN для эксперимента с прерыванием касания.",
-            None,
+        _ => Some(PinEntry::builtin().ask(
+            &Text {
+                title: "YubiKey: PIN".to_string(),
+                body: "PIN for the touch interruption experiment.".to_string(),
+                mark: None,
+                lang: Lang::En,
+            },
+            &|| false,
         )?),
     };
     let subject = Subject {
         serial,
         slot,
         algorithm: key.algorithm,
-        input: encoding::sign_input(&key.key, b"yubikey-helper probe", SSH_AGENT_RSA_SHA2_256)?,
+        input: encoding::sign_input(&key.key, b"yubihelper probe", SSH_AGENT_RSA_SHA2_256)?,
         pin,
     };
 
@@ -347,7 +354,7 @@ fn sign_child(slot: &str, serial: u32) -> anyhow::Result<()> {
         serial: Serial(serial),
         slot,
         algorithm: key.algorithm,
-        input: encoding::sign_input(&key.key, b"yubikey-helper probe", SSH_AGENT_RSA_SHA2_256)?,
+        input: encoding::sign_input(&key.key, b"yubihelper probe", SSH_AGENT_RSA_SHA2_256)?,
         pin: (!pin.is_empty()).then(|| Pin::new(pin.to_owned())),
     };
     let outcome = sign(&subject, || {

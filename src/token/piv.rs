@@ -4,6 +4,7 @@
 //! are one PC/SC transaction that ends with a card reset, so a verified PIN is
 //! never there for other programs to use.
 
+use crate::i18n::{Lang, fill};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use ssh_key::public::KeyData;
@@ -15,8 +16,8 @@ use yubikey::{PinPolicy, Serial, TouchPolicy as PivTouchPolicy, YubiKey};
 
 use super::card::{self, CardError};
 use super::encoding::{self, rsa_modulus_len};
-use super::{KeyInfo, Stage, Token, TokenError, TouchPolicy};
-use crate::pin::{self, PinCache};
+use super::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
+use crate::pin::PinCache;
 
 /// Wrong PIN entries tolerated per request before giving up.
 const MAX_PIN_PROMPTS: usize = 3;
@@ -68,6 +69,8 @@ pub struct PivToken {
     serial: Option<Serial>,
     slots: Vec<SlotId>,
     pins: PinCache,
+    /// The language of what the user is told about the PIN.
+    lang: Lang,
     /// Held for the whole duration of any device access.
     device: Mutex<()>,
     inventory: Mutex<Option<Inventory>>,
@@ -90,9 +93,16 @@ impl PivToken {
             serial: serial.map(Serial),
             slots,
             pins,
+            lang: Lang::default(),
             device: Mutex::new(()),
             inventory: Mutex::new(None),
         })
+    }
+
+    /// Sets the language of what the user is told about the PIN.
+    pub fn with_language(mut self, lang: Lang) -> Self {
+        self.lang = lang;
+        self
     }
 
     fn open(&self) -> Result<YubiKey, TokenError> {
@@ -168,10 +178,10 @@ impl Token for PivToken {
         key: &KeyData,
         data: &[u8],
         flags: u32,
-        proceed: &mut dyn FnMut(Stage) -> bool,
+        attendant: &mut dyn Attendant,
     ) -> Result<Signature, TokenError> {
         let _device = self.device.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.sign_locked(key, data, flags, proceed);
+        let result = self.sign_locked(key, data, flags, attendant);
         if matches!(result, Err(TokenError::Device(_) | TokenError::UnknownKey)) {
             // The slots may have changed under us (a key regenerated with
             // another tool): read them again next time.
@@ -192,7 +202,7 @@ impl PivToken {
         key: &KeyData,
         data: &[u8],
         flags: u32,
-        proceed: &mut dyn FnMut(Stage) -> bool,
+        attendant: &mut dyn Attendant,
     ) -> Result<Signature, TokenError> {
         // The slots are read through the device library; the PIN and the
         // signature go through `card`, which keeps them in one transaction.
@@ -208,22 +218,23 @@ impl PivToken {
             .ok_or(TokenError::UnknownKey)?;
         let input = encoding::sign_input(key, data, flags)?;
         let needs_pin = slot_key.pin_policy != Some(PinPolicy::Never);
-        let description = format!(
-            "Введите PIN для ключа {} (YubiKey #{device}).",
-            slot_key.comment
+        let texts = self.lang.texts();
+        let description = fill(
+            texts.pin_request,
+            &[("key", &slot_key.comment), ("device", &device.to_string())],
         );
         let mut error: Option<String> = None;
         for _ in 0..MAX_PIN_PROMPTS {
             let pin = match needs_pin {
                 true => Some(match self.pins.get(device) {
                     Some(pin) => (pin, true),
-                    None => (pin::ask(&description, error.as_deref())?, false),
+                    None => (attendant.pin(&description, error.as_deref())?, false),
                 }),
                 false => None,
             };
             // The prompt may have been open for a while; a PIN typed for a
             // request that is gone is not sent anywhere.
-            if pin.is_some() && !proceed(Stage::Pin) {
+            if pin.is_some() && !attendant.proceed(Stage::Pin) {
                 return Err(TokenError::Abandoned);
             }
             let outcome = card::sign_on_reader(
@@ -235,7 +246,7 @@ impl PivToken {
                     slot: slot_key.slot.into(),
                     input: &input,
                 },
-                &mut || proceed(Stage::Touch),
+                &mut || attendant.proceed(Stage::Touch),
             );
             let cached = pin.as_ref().is_some_and(|(_, cached)| *cached);
             if let (true, Some((pin, false))) = (outcome.pin_accepted, &pin) {
@@ -253,7 +264,7 @@ impl PivToken {
                         "wrong PIN ({}), {tries} tries left",
                         if cached { "remembered" } else { "entered" }
                     );
-                    error = Some(format!("Неверный PIN, осталось попыток: {tries}"));
+                    error = Some(fill(texts.pin_wrong, &[("tries", &tries.to_string())]));
                 }
                 Err(CardError::PinBlocked) => {
                     self.pins.clear();

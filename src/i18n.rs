@@ -1,0 +1,416 @@
+//! What the program says to the user, in the languages it speaks.
+//!
+//! The language is taken from the environment the way gettext does it:
+//! `LC_ALL`, `LC_MESSAGES`, `LANG`, with `LANGUAGE` as a list of preferences
+//! on top. For the agent that is the environment of the terminal it was
+//! started from. Anything else than the languages here is English.
+
+use std::ffi::OsString;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lang {
+    #[default]
+    En,
+    Ru,
+    Fi,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 3] = [Lang::En, Lang::Ru, Lang::Fi];
+
+    /// `en`, `ru`, `fi`: how the language is named in `YKH_LANG`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Ru => "ru",
+            Self::Fi => "fi",
+        }
+    }
+
+    /// The language of a locale name such as `ru_RU.UTF-8`, `fi` or
+    /// `fi_FI@euro`, if it is one of ours.
+    pub fn from_locale(locale: &str) -> Option<Self> {
+        let language = locale
+            .split(['_', '.', '@', '-'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        Self::ALL.into_iter().find(|lang| lang.code() == language)
+    }
+
+    /// The language the process environment asks for.
+    pub fn from_env() -> Self {
+        Self::detect(|name| std::env::var_os(name))
+    }
+
+    /// The same for any source of variables.
+    pub fn detect(var: impl Fn(&str) -> Option<OsString>) -> Self {
+        let get = |name: &str| {
+            var(name)
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.is_empty())
+        };
+        let Some(locale) = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(get) else {
+            return Self::En;
+        };
+        // In the C locale programs speak English whatever LANGUAGE says.
+        if matches!(locale.split('.').next(), Some("C" | "POSIX")) {
+            return Self::En;
+        }
+        if let Some(preferences) = get("LANGUAGE") {
+            // The first one somebody can speak; "C" in the list is English.
+            for preference in preferences.split(':') {
+                if preference == "C" {
+                    return Self::En;
+                }
+                if let Some(lang) = Self::from_locale(preference) {
+                    return lang;
+                }
+            }
+        }
+        Self::from_locale(&locale).unwrap_or_default()
+    }
+
+    pub fn texts(self) -> &'static Texts {
+        match self {
+            Self::En => &EN,
+            Self::Ru => &RU,
+            Self::Fi => &FI,
+        }
+    }
+}
+
+/// Puts values into a text: `{name}` becomes the value given for `name`.
+pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut text = template.to_owned();
+    for (name, value) in values {
+        text = text.replace(&format!("{{{name}}}"), value);
+    }
+    text
+}
+
+/// Every text in one language. The four labels (`who`, `where_to`, `what`,
+/// `key`) are of one width, so that what follows them stands in a column.
+pub struct Texts {
+    pub title_touch: &'static str,
+    pub title_pin: &'static str,
+    pub touch_heading: &'static str,
+    /// `{secs}`.
+    pub touch_timeout: &'static str,
+    /// Starts a line that must stand out.
+    pub warning: &'static str,
+    pub mark: &'static str,
+    pub mark_missing: &'static str,
+    pub who: &'static str,
+    pub who_unknown: &'static str,
+    pub where_to: &'static str,
+    pub host_hashed: &'static str,
+    pub host_unknown: &'static str,
+    pub host_unbound: &'static str,
+    pub host_mismatch: &'static str,
+    /// `{fp}`.
+    pub host_key_known: &'static str,
+    /// `{fp}`.
+    pub host_key_unknown: &'static str,
+    /// `{ca}`.
+    pub cert_trusted: &'static str,
+    /// `{ca}`.
+    pub cert_bad: &'static str,
+    pub session_mismatch: &'static str,
+    pub host_unsigned: &'static str,
+    pub what: &'static str,
+    /// `{ns}`.
+    pub what_signature: &'static str,
+    /// `{len}`.
+    pub what_other: &'static str,
+    pub forwarded: &'static str,
+    pub key: &'static str,
+    /// `{key}`, `{device}`.
+    pub pin_request: &'static str,
+    /// `{tries}`.
+    pub pin_wrong: &'static str,
+    pub pin_empty: &'static str,
+    pub pin_hint: &'static str,
+    pub cancel: &'static str,
+    pub close: &'static str,
+    pub submit: &'static str,
+}
+
+impl Texts {
+    /// All of them, for checks that go over every text.
+    pub fn all(&self) -> [&'static str; 32] {
+        [
+            self.title_touch,
+            self.title_pin,
+            self.touch_heading,
+            self.touch_timeout,
+            self.warning,
+            self.mark,
+            self.mark_missing,
+            self.who,
+            self.who_unknown,
+            self.where_to,
+            self.host_hashed,
+            self.host_unknown,
+            self.host_unbound,
+            self.host_mismatch,
+            self.host_key_known,
+            self.host_key_unknown,
+            self.cert_trusted,
+            self.cert_bad,
+            self.session_mismatch,
+            self.host_unsigned,
+            self.what,
+            self.what_signature,
+            self.what_other,
+            self.forwarded,
+            self.key,
+            self.pin_request,
+            self.pin_wrong,
+            self.pin_empty,
+            self.pin_hint,
+            self.cancel,
+            self.close,
+            self.submit,
+        ]
+    }
+}
+
+static EN: Texts = Texts {
+    title_touch: "YubiKey: touch the key",
+    title_pin: "YubiKey: PIN",
+    touch_heading: "Touch the key to allow the signature.",
+    touch_timeout: "About {secs} s to touch. After \"Cancel\" the key stays busy until that time runs out.",
+    warning: "WARNING",
+    mark: "Mark:  ",
+    mark_missing: "none — the request is not from an ssh that showed a mark in the terminal",
+    who: "Who:   ",
+    who_unknown: "process not identified",
+    where_to: "Where: ",
+    host_hashed: "<name hidden by a hash>",
+    host_unknown: "<unknown host>",
+    host_unbound: "<host not named by the client>",
+    host_mismatch: "<host not determined>",
+    host_key_known: "host key {fp} is in known_hosts",
+    host_key_unknown: "host key {fp} is not in known_hosts",
+    cert_trusted: "host certificate is signed by the trusted CA {ca}",
+    cert_bad: "host certificate from CA {ca} did not pass the check",
+    session_mismatch: "the client announced a session other than the one it signs",
+    host_unsigned: "the host is named by the client, the signature itself does not have it",
+    what: "What:  ",
+    what_signature: "signature of data, namespace \"{ns}\"",
+    what_other: "signature of arbitrary data, {len} bytes",
+    forwarded: "the request came through a forwarded agent",
+    key: "Key:   ",
+    pin_request: "Enter the PIN of the key {key} (YubiKey #{device}).",
+    pin_wrong: "wrong PIN, tries left: {tries}",
+    pin_empty: "The PIN cannot be empty",
+    pin_hint: "PIN: 6 to 8 characters",
+    cancel: "Cancel",
+    close: "Close",
+    submit: "OK",
+};
+
+static RU: Texts = Texts {
+    title_touch: "YubiKey: коснись ключа",
+    title_pin: "YubiKey: PIN",
+    touch_heading: "Коснись ключа, чтобы разрешить подпись.",
+    touch_timeout: "На касание около {secs} с. После «Отмены» ключ занят, пока это время не выйдет.",
+    warning: "ВНИМАНИЕ",
+    mark: "Метка: ",
+    mark_missing: "нет — запрос не от ssh, показавшего метку в терминале",
+    who: "Кто:  ",
+    who_unknown: "процесс не определён",
+    where_to: "Куда: ",
+    host_hashed: "<имя скрыто хэшем>",
+    host_unknown: "<неизвестный хост>",
+    host_unbound: "<хост не указан клиентом>",
+    host_mismatch: "<хост не определён>",
+    host_key_known: "host key {fp} есть в known_hosts",
+    host_key_unknown: "host key {fp} нет в known_hosts",
+    cert_trusted: "сертификат хоста подписан доверенным CA {ca}",
+    cert_bad: "сертификат хоста от CA {ca} не прошёл проверку",
+    session_mismatch: "клиент заявил другую сессию, чем подписывает",
+    host_unsigned: "хост назван клиентом, в самой подписи его нет",
+    what: "Что:  ",
+    what_signature: "подпись данных, namespace «{ns}»",
+    what_other: "подпись произвольных данных, {len} байт",
+    forwarded: "запрос пришёл через проброшенный агент",
+    key: "Ключ: ",
+    pin_request: "Введите PIN для ключа {key} (YubiKey #{device}).",
+    pin_wrong: "неверный PIN, осталось попыток: {tries}",
+    pin_empty: "PIN не может быть пустым",
+    pin_hint: "PIN: от 6 до 8 символов",
+    cancel: "Отмена",
+    close: "Закрыть",
+    submit: "OK",
+};
+
+static FI: Texts = Texts {
+    title_touch: "YubiKey: kosketa avainta",
+    title_pin: "YubiKey: PIN",
+    touch_heading: "Kosketa avainta salliaksesi allekirjoituksen.",
+    touch_timeout: "Kosketukseen on aikaa noin {secs} s. Peruutuksen jälkeen avain on varattu, kunnes aika kuluu umpeen.",
+    warning: "VAROITUS",
+    mark: "Merkki: ",
+    mark_missing: "ei ole — pyyntö ei tule ssh:lta, joka näytti merkin päätteessä",
+    who: "Kuka:   ",
+    who_unknown: "prosessia ei tunnistettu",
+    where_to: "Minne:  ",
+    host_hashed: "<nimi on tiivisteen takana>",
+    host_unknown: "<tuntematon palvelin>",
+    host_unbound: "<asiakas ei ilmoittanut palvelinta>",
+    host_mismatch: "<palvelinta ei voitu määrittää>",
+    host_key_known: "host key {fp} on known_hosts:ssa",
+    host_key_unknown: "host key {fp} puuttuu known_hosts:sta",
+    cert_trusted: "palvelimen varmenteen on allekirjoittanut luotettu CA {ca}",
+    cert_bad: "palvelimen varmenne (CA {ca}) ei läpäissyt tarkistusta",
+    session_mismatch: "asiakas ilmoitti eri istunnon kuin sen, jota se allekirjoittaa",
+    host_unsigned: "palvelimen ilmoitti asiakas, itse allekirjoituksessa sitä ei ole",
+    what: "Mitä:   ",
+    what_signature: "tietojen allekirjoitus, namespace \"{ns}\"",
+    what_other: "mielivaltaisten tietojen allekirjoitus, {len} tavua",
+    forwarded: "pyyntö tuli välitetyn agentin kautta",
+    key: "Avain:  ",
+    pin_request: "Anna avaimen {key} PIN-koodi (YubiKey #{device}).",
+    pin_wrong: "väärä PIN-koodi, yrityksiä jäljellä: {tries}",
+    pin_empty: "PIN-koodi ei voi olla tyhjä",
+    pin_hint: "PIN: 6-8 merkkiä",
+    cancel: "Peruuta",
+    close: "Sulje",
+    submit: "OK",
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lang(vars: &[(&str, &str)]) -> Lang {
+        Lang::detect(|name| {
+            vars.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| OsString::from(value))
+        })
+    }
+
+    #[test]
+    fn english_unless_the_environment_asks_for_another_language() {
+        assert_eq!(lang(&[]), Lang::En);
+        assert_eq!(lang(&[("LANG", "")]), Lang::En);
+        assert_eq!(lang(&[("LANG", "C")]), Lang::En);
+        assert_eq!(lang(&[("LANG", "C.UTF-8")]), Lang::En);
+        assert_eq!(lang(&[("LANG", "POSIX")]), Lang::En);
+        assert_eq!(lang(&[("LANG", "en_US.UTF-8")]), Lang::En);
+        // A language the program does not speak.
+        assert_eq!(lang(&[("LANG", "de_DE.UTF-8")]), Lang::En);
+    }
+
+    #[test]
+    fn language_is_the_one_of_the_locale() {
+        assert_eq!(lang(&[("LANG", "ru_RU.UTF-8")]), Lang::Ru);
+        assert_eq!(lang(&[("LANG", "fi_FI.UTF-8")]), Lang::Fi);
+        assert_eq!(lang(&[("LANG", "fi")]), Lang::Fi);
+        assert_eq!(lang(&[("LANG", "fi_FI@euro")]), Lang::Fi);
+        assert_eq!(lang(&[("LANG", "RU_ru")]), Lang::Ru);
+    }
+
+    #[test]
+    fn more_specific_variables_win() {
+        let all = [
+            ("LC_ALL", "fi_FI.UTF-8"),
+            ("LC_MESSAGES", "ru_RU.UTF-8"),
+            ("LANG", "en_US.UTF-8"),
+        ];
+        assert_eq!(lang(&all), Lang::Fi);
+        assert_eq!(lang(&all[1..]), Lang::Ru);
+        assert_eq!(lang(&all[2..]), Lang::En);
+        // An empty variable is as good as none.
+        assert_eq!(lang(&[("LC_ALL", ""), ("LANG", "ru_RU.UTF-8")]), Lang::Ru);
+        // Other categories are not about messages.
+        assert_eq!(
+            lang(&[("LC_TIME", "ru_RU.UTF-8"), ("LANG", "en_US.UTF-8")]),
+            Lang::En
+        );
+    }
+
+    #[test]
+    fn language_list_is_a_preference_over_the_locale() {
+        let with = |language: &str, locale: &str| lang(&[("LANGUAGE", language), ("LANG", locale)]);
+        assert_eq!(with("fi:ru", "ru_RU.UTF-8"), Lang::Fi);
+        assert_eq!(with("ru", "en_US.UTF-8"), Lang::Ru);
+        // The first one the program speaks.
+        assert_eq!(with("de:fi:ru", "en_US.UTF-8"), Lang::Fi);
+        assert_eq!(with("en_GB:ru", "ru_RU.UTF-8"), Lang::En);
+        // None of them: the locale decides.
+        assert_eq!(with("de:fr", "ru_RU.UTF-8"), Lang::Ru);
+        // As with gettext: the list means nothing in the C locale or alone.
+        assert_eq!(with("ru", "C"), Lang::En);
+        assert_eq!(with("ru", "C.UTF-8"), Lang::En);
+        assert_eq!(lang(&[("LANGUAGE", "ru")]), Lang::En);
+    }
+
+    #[test]
+    fn values_are_put_in_by_name() {
+        assert_eq!(
+            fill("{a} and {b}, {a} again", &[("a", "1"), ("b", "2")]),
+            "1 and 2, 1 again"
+        );
+    }
+
+    fn placeholders(text: &str) -> Vec<&str> {
+        let mut names: Vec<&str> = text
+            .split('{')
+            .skip(1)
+            .filter_map(|rest| rest.split_once('}'))
+            .map(|(name, _)| name)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// A translation that drops or misnames a value would show the user a
+    /// text with a hole in it.
+    #[test]
+    fn every_language_has_every_text_with_the_same_values() {
+        for lang in Lang::ALL {
+            for (text, english) in lang.texts().all().into_iter().zip(EN.all()) {
+                assert!(
+                    !text.is_empty(),
+                    "{lang:?}: empty where English has {english:?}"
+                );
+                assert_eq!(
+                    placeholders(text),
+                    placeholders(english),
+                    "{lang:?}: {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn labels_of_one_language_make_a_column() {
+        for lang in Lang::ALL {
+            let texts = lang.texts();
+            let width = texts.who.chars().count();
+            for label in [texts.where_to, texts.what, texts.key] {
+                assert_eq!(label.chars().count(), width, "{lang:?}: {label:?}");
+                assert!(label.ends_with(' '), "{lang:?}: {label:?}");
+            }
+        }
+    }
+
+    /// The dialog tells a warning by this word, whatever the language of
+    /// the process that draws it.
+    #[test]
+    fn warning_words_do_not_occur_in_other_texts() {
+        for lang in Lang::ALL {
+            let texts = lang.texts();
+            for text in texts.all() {
+                for other in Lang::ALL {
+                    let word = other.texts().warning;
+                    assert!(text == word || !text.contains(word), "{lang:?}: {text:?}");
+                }
+            }
+        }
+    }
+}

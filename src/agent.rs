@@ -25,10 +25,13 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tokio_util::sync::CancellationToken;
 
 use crate::hosts::{ClientTarget, HostKeys, HostMatch};
+use crate::i18n::Lang;
 use crate::peer::{self, Process};
+use crate::pin::{Pin, PinEntry};
 use crate::prompt::{self, Details, Dialog, Host, Target};
 use crate::request::{self, Bind, HostIdentity, HostKey, Purpose};
-use crate::token::{KeyInfo, Stage, Token, TokenError, TouchPolicy};
+use crate::tags::{self, Marks};
+use crate::token::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
 
 /// Upper bound for one protocol message, the same as in OpenSSH.
 const MAX_MESSAGE_LEN: usize = 256 * 1024;
@@ -53,11 +56,15 @@ const SHORTEST_TOUCH_TIMEOUT: Duration = Duration::from_secs(1);
 pub struct Settings {
     /// `None` disables the dialog.
     pub dialog: Option<Dialog>,
+    /// How the PIN is asked for.
+    pub pin: PinEntry,
     /// How long a signature with an unknown touch policy may take before the
     /// dialog is shown.
     pub touch_delay: Duration,
     pub known_hosts: Vec<PathBuf>,
     pub resolve_with_ssh: bool,
+    /// The language of the dialogs.
+    pub lang: Lang,
 }
 
 pub struct Agent {
@@ -69,6 +76,33 @@ pub struct Agent {
     /// tell; this starts as the documented value and is replaced by what is
     /// observed when a request runs into the timeout.
     touch_timeout_ms: Arc<AtomicU64>,
+    /// Marks handed out to `ssh` processes, see `tags`.
+    marks: Arc<std::sync::Mutex<Marks>>,
+}
+
+/// The agent's side of a signature in progress, on the token's thread.
+struct Attending {
+    abandoned: Arc<AtomicBool>,
+    /// Tells the request's task that the key is about to wait for a touch.
+    touch_tx: mpsc::UnboundedSender<()>,
+    pin: PinEntry,
+    details: Details,
+}
+
+impl Attendant for Attending {
+    fn proceed(&mut self, stage: Stage) -> bool {
+        let proceed = !self.abandoned.load(Ordering::SeqCst);
+        if proceed && stage == Stage::Touch {
+            let _ = self.touch_tx.send(());
+        }
+        proceed
+    }
+
+    fn pin(&mut self, request: &str, error: Option<&str>) -> Result<Pin, TokenError> {
+        let text = prompt::render_pin(&self.details, request, error);
+        let abandoned = &self.abandoned;
+        self.pin.ask(&text, &|| abandoned.load(Ordering::SeqCst))
+    }
 }
 
 /// State of one client connection.
@@ -97,6 +131,7 @@ impl Agent {
             settings,
             device: Arc::new(Mutex::new(())),
             touch_timeout_ms: Arc::new(AtomicU64::new(DEFAULT_TOUCH_TIMEOUT.as_millis() as u64)),
+            marks: Arc::default(),
         })
     }
 
@@ -200,6 +235,16 @@ impl Agent {
                     Response::Failure
                 }
             },
+            Request::Extension(extension) if extension.name == tags::EXTENSION => {
+                self.issue_mark(session).await
+            }
+            // For a second start of the agent, which reports this one instead.
+            Request::Extension(extension) if extension.name == tags::PID_EXTENSION => {
+                Response::ExtensionResponse(Extension {
+                    name: tags::PID_EXTENSION.to_string(),
+                    details: std::process::id().to_be_bytes().to_vec().into(),
+                })
+            }
             Request::Extension(extension) => bind_session(session, &extension),
             // `ssh-add -D`: the keys live on the device, what can be dropped is the PIN.
             Request::RemoveAllIdentities => {
@@ -208,6 +253,38 @@ impl Agent {
                 Response::Success
             }
             _ => Response::Failure,
+        }
+    }
+
+    /// Hands the program that ran the asking helper its mark.
+    async fn issue_mark(&self, session: &Session) -> Response {
+        let Some(helper) = session.peer_pid else {
+            return Response::Failure;
+        };
+        let marks = self.marks.clone();
+        let issued = spawn_blocking(move || {
+            let owner = peer::invoker(helper)
+                .ok_or_else(|| io::Error::other("the asking process is gone"))?;
+            marks.lock().unwrap_or_else(|e| e.into_inner()).issue(
+                owner,
+                tags::system_random,
+                |process| peer::identify(process.pid) == Some(process),
+            )
+        })
+        .await;
+        match issued {
+            Ok(Ok((mark, fresh))) => Response::ExtensionResponse(Extension {
+                name: tags::EXTENSION.to_string(),
+                details: tags::encode_reply(&mark, fresh).into(),
+            }),
+            Ok(Err(e)) => {
+                log::warn!("no mark issued: {e}");
+                Response::Failure
+            }
+            Err(e) => {
+                log::error!("issuing a mark: {e}");
+                Response::Failure
+            }
         }
     }
 
@@ -262,16 +339,13 @@ impl Agent {
         let (touch_tx, mut touch_rx) = mpsc::unbounded_channel();
         let mut job = {
             let token = self.token.clone();
-            let abandoned = abandoned.clone();
-            spawn_blocking(move || {
-                token.sign(&key, &request.data, request.flags, &mut |stage| {
-                    let proceed = !abandoned.load(Ordering::SeqCst);
-                    if proceed && stage == Stage::Touch {
-                        let _ = touch_tx.send(());
-                    }
-                    proceed
-                })
-            })
+            let mut attending = Attending {
+                abandoned: abandoned.clone(),
+                touch_tx,
+                pin: self.settings.pin.clone(),
+                details: details.clone(),
+            };
+            spawn_blocking(move || token.sign(&key, &request.data, request.flags, &mut attending))
         };
 
         let mut waiting_for_touch = false;
@@ -352,12 +426,17 @@ impl Agent {
     }
 
     async fn describe(&self, session: &Session, key: &KeyInfo, data: &[u8]) -> Details {
-        let chain = match session.peer_pid {
-            Some(pid) => spawn_blocking(move || peer::process_chain(pid))
+        let (chain, client) = match session.peer_pid {
+            Some(pid) => spawn_blocking(move || (peer::process_chain(pid), peer::identify(pid)))
                 .await
                 .unwrap_or_default(),
-            None => Vec::new(),
+            None => (Vec::new(), None),
         };
+        let mark = self
+            .marks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .of(client);
         let target = match request::purpose(data) {
             Purpose::UserAuth {
                 user,
@@ -381,6 +460,8 @@ impl Agent {
             target,
             forwarded: session.is_forwarded(),
             touch_timeout: Duration::from_millis(self.touch_timeout_ms.load(Ordering::Relaxed)),
+            mark,
+            lang: self.settings.lang,
         }
     }
 
@@ -521,22 +602,49 @@ async fn close(dialog: &mut Option<(Child, Instant)>) {
 
 /// Creates the agent socket, readable and writable by the owner only.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
+    listen(bind_std(path)?)
+}
+
+/// The same outside of an async runtime, for a process that is yet to fork.
+pub fn bind_std(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
     if let Some(parent) = path.parent().filter(|parent| !parent.exists()) {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(parent)?;
     }
-    if path.exists() {
-        if std::os::unix::net::UnixStream::connect(path).is_ok() {
-            return Err(io::Error::new(
+    if let Some(running) = running(path) {
+        return Err(match running {
+            Ok(pid) => io::Error::new(
                 io::ErrorKind::AddrInUse,
-                format!("another agent is listening on {}", path.display()),
-            ));
-        }
+                format!(
+                    "another agent, pid {pid}, is listening on {}",
+                    path.display()
+                ),
+            ),
+            Err(e) => io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("another agent is listening on {}: {e}", path.display()),
+            ),
+        });
+    }
+    if path.exists() {
         std::fs::remove_file(path)?;
     }
-    let listener = UnixListener::bind(path)?;
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
+}
+
+/// Hands a socket made by [`bind_std`] to the async runtime.
+pub fn listen(listener: std::os::unix::net::UnixListener) -> io::Result<UnixListener> {
+    listener.set_nonblocking(true)?;
+    UnixListener::from_std(listener)
+}
+
+/// The process id of the agent already listening on `path`, if one is:
+/// an error when whatever listens there does not say.
+pub fn running(path: &Path) -> Option<io::Result<u32>> {
+    let stream = std::os::unix::net::UnixStream::connect(path).ok()?;
+    Some(tags::agent_pid(stream))
 }

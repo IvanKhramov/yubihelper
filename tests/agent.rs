@@ -13,11 +13,19 @@ use ssh_key::public::KeyData;
 use ssh_key::{PrivateKey, Signature};
 use tempfile::TempDir;
 use tokio::process::Command;
-use yubikey_helper::agent::{self, Agent, Settings};
-use yubikey_helper::prompt::Dialog;
-use yubikey_helper::token::{KeyInfo, Stage, Token, TokenError, TouchPolicy};
+use yubihelper::agent::{self, Agent, Settings};
+use yubihelper::i18n::Lang;
+use yubihelper::pin::PinEntry;
+use yubihelper::prompt::Dialog;
+use yubihelper::token::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
 
 const KEY_COMMENT: &str = "software test key";
+
+/// What the software token says when it asks for its PIN.
+const PIN_REQUEST: &str = "Введите PIN для программного ключа.";
+
+/// What the stand-in PIN dialog answers.
+const TYPED_PIN: &str = "246810";
 
 /// Signs in software after a pause that stands in for the touch wait.
 struct SoftToken {
@@ -28,6 +36,10 @@ struct SoftToken {
     touch_wait: Duration,
     /// Nobody touches the key: the wait ends in a refusal.
     never_touched: AtomicBool,
+    /// The key wants its PIN before every signature.
+    asks_for_pin: AtomicBool,
+    /// PINs the token was given.
+    pins: std::sync::Mutex<Vec<String>>,
     busy: AtomicBool,
     overlaps: AtomicUsize,
     signatures: AtomicUsize,
@@ -47,7 +59,7 @@ impl Token for SoftToken {
         key: &KeyData,
         data: &[u8],
         _flags: u32,
-        proceed: &mut dyn FnMut(Stage) -> bool,
+        attendant: &mut dyn Attendant,
     ) -> Result<Signature, TokenError> {
         if key != self.key.public_key().key_data() {
             return Err(TokenError::UnknownKey);
@@ -55,11 +67,17 @@ impl Token for SoftToken {
         if self.busy.swap(true, Ordering::SeqCst) {
             self.overlaps.fetch_add(1, Ordering::SeqCst);
         }
+        if self.asks_for_pin.load(Ordering::SeqCst) {
+            let pin = attendant.pin(PIN_REQUEST, None).inspect_err(|_| {
+                self.busy.store(false, Ordering::SeqCst);
+            })?;
+            self.pins.lock().unwrap().push(pin.to_string());
+        }
         let pin_accepted = self.pin_wait.is_zero() || {
             std::thread::sleep(self.pin_wait);
-            proceed(Stage::Pin)
+            attendant.proceed(Stage::Pin)
         };
-        let result = if pin_accepted && proceed(Stage::Touch) {
+        let result = if pin_accepted && attendant.proceed(Stage::Touch) {
             std::thread::sleep(self.touch_wait);
             if self.never_touched.load(Ordering::SeqCst) {
                 self.busy.store(false, Ordering::SeqCst);
@@ -119,6 +137,8 @@ impl Harness {
             pin_wait,
             touch_wait,
             never_touched: AtomicBool::new(false),
+            asks_for_pin: AtomicBool::new(false),
+            pins: std::sync::Mutex::new(Vec::new()),
             busy: AtomicBool::new(false),
             overlaps: AtomicUsize::new(0),
             signatures: AtomicUsize::new(0),
@@ -139,11 +159,25 @@ impl Harness {
         std::fs::write(path("dialog"), script).unwrap();
         std::fs::set_permissions(path("dialog"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
+        // The stand-in PIN dialog records its text in `pin-shown.<pid>` and
+        // answers at once, unless the file `pin-stay` tells it to stay open.
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$YKH_TEXT\" > '{dir}/pin-shown.'$$\n\
+             if [ -e '{dir}/pin-stay' ]; then exec sleep 60; fi\necho {TYPED_PIN}\n",
+            dir = dir.path().display()
+        );
+        std::fs::write(path("pin-dialog"), script).unwrap();
+        std::fs::set_permissions(path("pin-dialog"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
         let settings = Settings {
             dialog: Dialog::new(vec![path("dialog").to_string_lossy().into_owned()]),
+            pin: PinEntry::Program(vec![path("pin-dialog").to_string_lossy().into_owned()]),
             touch_delay: Duration::from_millis(100),
             known_hosts: vec![path("known_hosts")],
             resolve_with_ssh: false,
+            // The texts these tests look for are the Russian ones.
+            lang: Lang::Ru,
         };
         let socket = path("agent.sock");
         let listener = agent::bind(&socket).unwrap();
@@ -1101,4 +1135,278 @@ async fn dialog_states_the_touch_timeout_and_learns_the_real_one() {
     for (_, text) in &dialogs {
         assert!(text.contains("После «Отмены» ключ занят"), "{text}");
     }
+}
+
+/// Adds the mark helper to the client configuration, the way a user would
+/// in `~/.ssh/config`. `ending` is appended to the command line.
+fn configure_marks(harness: &Harness, ending: &str) {
+    std::fs::write(harness.path("empty.toml"), "").unwrap();
+    let mut config = std::fs::read_to_string(harness.path("ssh_config")).unwrap();
+    config.push_str(&format!(
+        "Match exec \"{} --config {} tag --always --socket {} %h{ending}\"\n",
+        env!("CARGO_BIN_EXE_yubihelper"),
+        harness.path("empty.toml").display(),
+        harness.socket.display(),
+    ));
+    std::fs::write(harness.path("ssh_config"), config).unwrap();
+}
+
+/// Marks that `ssh` printed, each with the label that followed it.
+fn printed_marks(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| line.strip_prefix("yubihelper: "))
+        .map(|rest| {
+            let (mark, label) = rest.split_once("  ").expect("a mark and a label");
+            (mark.to_string(), label.to_string())
+        })
+        .collect()
+}
+
+fn assert_is_a_mark(mark: &str) {
+    let emoji: Vec<&str> = mark.split(' ').collect();
+    assert_eq!(emoji.len(), 3, "{mark:?}");
+    for one in emoji {
+        let mut chars = one.chars();
+        let known = chars
+            .next()
+            .is_some_and(|c| yubihelper::tags::ALPHABET.contains(&c));
+        assert!(known && chars.next().is_none(), "{mark:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mark_printed_by_ssh_is_shown_in_its_dialog_and_in_no_other() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let Some(server) = Server::start(&harness).await else {
+        return;
+    };
+    let port = server.port.to_string();
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    // Nobody has asked for a mark yet: dialogs do not mention marks.
+    run(&mut harness.sign_command("before"))
+        .await
+        .expect("signing succeeds");
+    assert!(!only_dialog(&harness).contains("Метка"));
+
+    configure_marks(&harness, "");
+    let output = run(harness.command("ssh").args([
+        "-F",
+        "ssh_config",
+        "-p",
+        &port,
+        "localhost",
+        "echo",
+        "logged-in",
+    ]))
+    .await
+    .expect("login succeeds");
+    assert!(output.contains("logged-in"), "{output}");
+    let printed = printed_marks(&output);
+    assert_eq!(printed.len(), 1, "one mark per ssh process: {output}");
+    let (mark, label) = &printed[0];
+    assert_is_a_mark(mark);
+    assert_eq!(label, "localhost");
+
+    // A request from a program that showed no mark says so.
+    run(&mut harness.sign_command("after"))
+        .await
+        .expect("signing succeeds");
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 3);
+    let with_mark: Vec<&String> = dialogs
+        .iter()
+        .map(|(_, text)| text)
+        .filter(|text| text.contains(&format!("Метка: {mark}\n")))
+        .collect();
+    assert_eq!(with_mark.len(), 1, "{dialogs:#?}");
+    assert!(
+        with_mark[0].contains("Куда: "),
+        "the login dialog: {dialogs:#?}"
+    );
+    let without: Vec<&String> = dialogs
+        .iter()
+        .map(|(_, text)| text)
+        .filter(|text| text.contains("Метка: нет"))
+        .collect();
+    assert_eq!(without.len(), 1, "{dialogs:#?}");
+    assert!(without[0].contains("namespace «test»"), "{dialogs:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_hop_of_a_jump_has_its_own_mark() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let Some(server) = Server::start(&harness).await else {
+        return;
+    };
+    let port = server.port.to_string();
+    // The shell cannot replace itself with the helper here: it stays as the
+    // helper's parent, between it and ssh.
+    configure_marks(&harness, "; true");
+
+    let output = run(harness.command("ssh").args([
+        "-F",
+        "ssh_config",
+        "-J",
+        &format!("localhost:{port}"),
+        "-p",
+        &port,
+        "127.0.0.1",
+        "echo",
+        "logged-in",
+    ]))
+    .await
+    .expect("login through the jump host succeeds");
+    assert!(output.contains("logged-in"), "{output}");
+
+    let printed = printed_marks(&output);
+    assert_eq!(printed.len(), 2, "one mark per ssh process: {output}");
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 2);
+    let user = current_user();
+    for (mark, host) in &printed {
+        assert_is_a_mark(mark);
+        let dialog = dialogs
+            .iter()
+            .map(|(_, text)| text)
+            .find(|text| text.contains(&format!("Куда: {user}@[{host}]:{port}")))
+            .unwrap_or_else(|| panic!("a dialog for {host}: {dialogs:#?}"));
+        assert!(
+            dialog.contains(&format!("Метка: {mark}\n")),
+            "the dialog for {host} shows the mark printed for {host}: {mark}\n{dialog}"
+        );
+    }
+}
+
+/// Texts and process ids of the PIN dialogs shown so far.
+fn pin_dialogs(harness: &Harness) -> Vec<(u32, String)> {
+    std::fs::read_dir(harness.dir.path())
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let pid = path
+                .file_name()?
+                .to_str()?
+                .strip_prefix("pin-shown.")?
+                .parse()
+                .ok()?;
+            Some((pid, std::fs::read_to_string(path).ok()?))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pin_dialog_says_what_the_pin_is_for_and_its_answer_reaches_the_key() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    harness.token.asks_for_pin.store(true, Ordering::SeqCst);
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    run(&mut harness.sign_command("letter"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.signature_is_valid("letter").await);
+
+    assert_eq!(*harness.token.pins.lock().unwrap(), [TYPED_PIN]);
+    let dialogs = pin_dialogs(&harness);
+    assert_eq!(dialogs.len(), 1);
+    let text = &dialogs[0].1;
+    // What the key asks, then the same facts as in the touch dialog.
+    assert!(text.starts_with(&format!("{PIN_REQUEST}\n\n")), "{text}");
+    assert!(text.contains("Кто:  ssh-keygen -Y sign"), "{text}");
+    assert!(
+        text.contains("Что:  подпись данных, namespace «test»"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("Ключ: {KEY_COMMENT}")), "{text}");
+    assert!(!text.contains("Коснись ключа"), "{text}");
+    // The touch dialog comes after the PIN, not together with it.
+    assert_eq!(harness.dialogs().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_hanging_up_closes_the_pin_dialog() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    harness.token.asks_for_pin.store(true, Ordering::SeqCst);
+    std::fs::write(harness.path("pin-stay"), "").unwrap();
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    let mut client = harness.sign_command("letter").spawn().unwrap();
+    eventually("the PIN dialog is shown", || {
+        !pin_dialogs(&harness).is_empty()
+    })
+    .await;
+    let dialog = pin_dialogs(&harness)[0].0;
+    assert!(process_is_alive(dialog));
+
+    client.kill().await.unwrap();
+    eventually("the PIN dialog is closed", || !process_is_alive(dialog)).await;
+    // The request is over: the next one is served, and nothing was signed
+    // or even asked of the key for the abandoned one.
+    std::fs::remove_file(harness.path("pin-stay")).unwrap();
+    run(&mut harness.sign_command("second"))
+        .await
+        .expect("signing succeeds");
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        harness.dialogs().len(),
+        1,
+        "one touch dialog, for the second"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_pin_dialog_refuses_the_request_without_a_touch_dialog() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    harness.token.asks_for_pin.store(true, Ordering::SeqCst);
+    // The dialog exits the way a cancelled one does.
+    std::fs::write(harness.path("pin-dialog"), "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    assert!(run(&mut harness.sign_command("letter")).await.is_err());
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+    assert!(harness.token.pins.lock().unwrap().is_empty());
+    assert!(harness.dialogs().is_empty());
 }

@@ -10,6 +10,8 @@ pub mod piv;
 use ssh_key::Signature;
 use ssh_key::public::KeyData;
 
+use crate::pin::Pin;
+
 /// Whether a signature with a key blocks on a physical touch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TouchPolicy {
@@ -54,6 +56,18 @@ pub enum TokenError {
     Device(String),
 }
 
+/// Whoever asked for a signature, as the token sees them while it works.
+pub trait Attendant {
+    /// Asked before each step that cannot be taken back, see [`Stage`].
+    /// `false` means the request was abandoned meanwhile; the token must
+    /// stop with [`TokenError::Abandoned`].
+    fn proceed(&mut self, stage: Stage) -> bool;
+
+    /// Asks the user for the PIN. `request` says what it is for, `error`
+    /// what was wrong with the previous attempt.
+    fn pin(&mut self, request: &str, error: Option<&str>) -> Result<Pin, TokenError>;
+}
+
 /// All methods block and must be called off the async runtime threads.
 pub trait Token: Send + Sync + 'static {
     /// Keys currently available. Must not block behind a running [`Token::sign`].
@@ -61,15 +75,13 @@ pub trait Token: Send + Sync + 'static {
 
     /// Signs `data` with `key`. `flags` are the SSH agent signature flags.
     ///
-    /// `proceed` is asked before each step that cannot be taken back, see
-    /// [`Stage`]. If it returns `false`, the request was abandoned meanwhile
-    /// and the token must stop with [`TokenError::Abandoned`].
+    /// `attendant` is how the token reaches the requester in the meantime.
     fn sign(
         &self,
         key: &KeyData,
         data: &[u8],
         flags: u32,
-        proceed: &mut dyn FnMut(Stage) -> bool,
+        attendant: &mut dyn Attendant,
     ) -> Result<Signature, TokenError>;
 
     /// Drops cached secrets such as the PIN.

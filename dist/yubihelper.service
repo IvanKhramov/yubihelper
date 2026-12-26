@@ -5,7 +5,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-ExecStart=%h/.cargo/bin/yubikey-helper agent
+ExecStart=%h/.cargo/bin/yubihelper agent -D
 Restart=on-failure
 
 [Install]

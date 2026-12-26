@@ -6,12 +6,16 @@
 
 pub mod agent;
 pub mod config;
+pub mod daemon;
 pub mod hostcert;
 pub mod hosts;
+pub mod i18n;
 pub mod peer;
 pub mod pin;
 pub mod platform;
 pub mod probe;
 pub mod prompt;
 pub mod request;
+pub mod tags;
 pub mod token;
+pub mod ui;

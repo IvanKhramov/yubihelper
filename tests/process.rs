@@ -23,10 +23,10 @@ fn agent_memory_is_closed_to_core_files_and_to_other_processes() {
     std::fs::write(&config, "").unwrap();
     let socket = dir.path().join("agent.sock");
     let agent = Running(
-        Command::new(env!("CARGO_BIN_EXE_yubikey-helper"))
+        Command::new(env!("CARGO_BIN_EXE_yubihelper"))
             .arg("--config")
             .arg(&config)
-            .args(["agent", "--socket"])
+            .args(["agent", "-D", "--socket"])
             .arg(&socket)
             .spawn()
             .expect("the agent starts"),

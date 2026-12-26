@@ -1,4 +1,4 @@
-# yubikey-helper
+# yubihelper
 
 An SSH agent for keys in the PIV applet of a YubiKey. When a signature needs a
 touch, it shows a dialog that says who is asking and where the login goes:
@@ -17,6 +17,9 @@ touch, it shows a dialog that says who is asking and where the login goes:
 Touching the key approves the request and the dialog disappears by itself. The
 only button is "Отмена". There is nothing to click to approve: a click can be
 made by malware, a touch cannot.
+
+The dialogs, this one and the one that asks for the PIN, are drawn by the
+program itself: nothing else has to be installed to show them.
 
 It replaces `ssh-add -c -s libykcs11.so`, where every signature takes a click
 in askpass and then a touch, twice for a login through a jump host.
@@ -51,6 +54,13 @@ in askpass and then a touch, twice for a login through a jump host.
 Read the dialog before touching. If the key blinks and there is no dialog, do
 not touch it: something is using the key behind the agent's back.
 
+## Download
+
+Every push to `main` is built by GitHub Actions; a tag `v*` publishes the
+binary on the [releases page](https://github.com/lazovskiy/yubihelper/releases)
+as `yubihelper-x86_64-linux` with its sha256. It is the Docker build described
+below: glibc 2.17 or newer, `libpcsclite` inside.
+
 ## Build
 
 Needs Rust, `pkg-config` and the PC/SC development files:
@@ -60,21 +70,78 @@ sudo apt install pkg-config libpcsclite-dev
 cargo install --path .
 ```
 
-At run time: `pcscd`, a `pinentry` program (`pinentry-gnome3` on GNOME) and
-`zenity` for the dialog.
+At run time: `pcscd`, and for the dialogs what any graphical program needs:
+Wayland or X11 and OpenGL.
+
+### In Docker: a binary for any x86-64 Linux
+
+```sh
+docker build --output type=local,dest=out .
+```
+
+leaves `out/yubihelper`, built to run on as many machines as possible:
+
+- **glibc 2.17 or newer.** That is the oldest glibc the Rust standard
+  library supports. The C compiler and the linker of the build are zig
+  (`cargo zigbuild`), which can build against any glibc version from a current
+  image; `--build-arg GLIBC=...` picks another. The build fails if the binary
+  asks for a newer symbol.
+- **Baseline x86-64.** Nothing newer than SSE2 is assumed (`-C
+  target-cpu=x86-64`, `-mcpu=x86_64`). Code that chooses a faster path after
+  asking the processor at run time keeps doing so.
+- **libpcsclite inside.** The client library of pcsc-lite is built from
+  source as a static library and linked in, so no `libpcsclite.so.1` is
+  needed. The library and `pcscd` must be of matching versions: they refuse
+  each other when their protocol versions differ. The Dockerfile pins 2.4.1,
+  the version in Ubuntu 26.04; `--build-arg PCSC_TAG=... --build-arg
+  PCSC_COMMIT=...` builds another.
+- What stays dynamic: glibc only (`libc`, `libm`, `libdl`, `libpthread`).
+- The dialogs load Wayland or X11, xkbcommon and the OpenGL driver at run
+  time. That is why the binary cannot be fully static: a static binary cannot
+  load libraries, and a graphics driver cannot be linked in.
+
+The versions of Rust, zig, `cargo-zigbuild` and meson are build arguments;
+the pcsc-lite sources are pinned by commit.
+
+The same tools compile the program for macOS (`--target
+aarch64-apple-darwin`) but cannot link it without the macOS SDK: the
+frameworks (AppKit, PCSC, OpenGL and others) come only with Xcode. With an SDK
+at hand, `SDKROOT` pointing at it is what `cargo zigbuild` needs. That build
+has not been made.
 
 ## Run
 
 ```sh
-yubikey-helper keys     # public keys found on the YubiKey, for authorized_keys
-yubikey-helper agent    # listens on $XDG_RUNTIME_DIR/yubikey-helper/agent.sock
+yubihelper keys             # public keys found on the YubiKey, for authorized_keys
+eval $(yubihelper agent)    # listens on $XDG_RUNTIME_DIR/yubihelper/agent.sock
 ```
 
-As a service of the graphical session:
+`yubihelper agent` is started the way `ssh-agent` is: it goes to the
+background and prints the shell commands that set `SSH_AUTH_SOCK` and
+`SSH_AGENT_PID`.
+
+| Option | Meaning |
+|---|---|
+| `-a PATH` (`--socket`) | Socket path. Unlike `ssh-agent`, the default is the fixed path above, not a new one for every start. |
+| `-s`, `-c` | Print Bourne shell or C shell commands. Default: by `$SHELL`. |
+| `-D` | Stay in the foreground. |
+| `-d` | Stay in the foreground and log in detail. |
+| `-k` | Stop the agent named by `$SSH_AGENT_PID` and print the commands that unset the variables: `eval $(yubihelper agent -k)`. |
+| `-t LIFE` | How long the PIN stays in memory: seconds, or `8h`, `1h30m`. The keys themselves never leave the agent's list, so this is what a lifetime means here. |
+| `COMMAND [ARG...]` | Run the command with the agent in its environment; the agent stops when the command ends. |
+
+Starting it again while it runs starts nothing: the command prints the
+variables of the running agent, so a shell profile can have the `eval` line
+as it is. Likewise a command is run with the agent that is already there,
+which then stays when the command ends. With `-D` or `-d` a second agent is
+an error, as is a socket some other program listens on. In the background the
+log goes nowhere; run with `-D` or `-d` to read it.
+
+As a service of the graphical session (the unit runs `agent -D`):
 
 ```sh
-install -Dm644 dist/yubikey-helper.service ~/.config/systemd/user/yubikey-helper.service
-systemctl --user enable --now yubikey-helper.service
+install -Dm644 dist/yubihelper.service ~/.config/systemd/user/yubihelper.service
+systemctl --user enable --now yubihelper.service
 ```
 
 Point `ssh` at the agent in `~/.ssh/config`. This works no matter which agent
@@ -82,7 +149,7 @@ the desktop puts into `SSH_AUTH_SOCK`:
 
 ```
 Host *
-    IdentityAgent ${XDG_RUNTIME_DIR}/yubikey-helper/agent.sock
+    IdentityAgent ${XDG_RUNTIME_DIR}/yubihelper/agent.sock
 ```
 
 `ssh-add` and `ssh-keygen -Y sign` only look at `SSH_AUTH_SOCK`; set it to the
@@ -90,21 +157,72 @@ same path to use them with this agent. `ssh-add -D` makes the agent forget the
 PIN and read the slots again; do that after changing keys or the PIN with
 another tool. A remembered PIN that is no longer right costs one PIN retry.
 
+## Marks: which `ssh` is the dialog for
+
+A dialog appears a moment after `ssh` is started, and so would the dialog of
+a request that something else slipped in at that moment. To tell them apart,
+let `ssh` show a mark. At the end of `~/.ssh/config`:
+
+```
+Match exec "yubihelper tag %h"
+```
+
+`ssh` then prints three emoji before it connects, and the dialogs for the
+requests of that very `ssh` process show the same three:
+
+```
+$ ssh db
+yubihelper: 🐢 🍌 🔑  db.example.com
+```
+
+- The agent picks the emoji at random and remembers them for the process that
+  ran the command. A request from any other process gets other emoji or, once
+  marks are in use, the line "Метка: нет".
+- Through a jump host there are two `ssh` processes, two marks and two
+  dialogs; the host name after the mark tells which is which.
+- Nothing is printed when the output is not a terminal (`git`, `scp` in a
+  script), and such requests have no mark.
+- The `Match` line starts a block: put it last, so that no option ends up
+  inside it. More than one `Match exec` in a file is fine. Add criteria in
+  front to limit it, e.g. `Match host *.example.com exec "…"`.
+- It raises the bar, it is not a proof: a program that reads the terminal and
+  draws a window over the real dialog gets around it.
+
+## Languages
+
+The dialogs speak English, Russian and Finnish. The language is that of the
+environment the agent is started in, read the way gettext reads it: `LC_ALL`,
+then `LC_MESSAGES`, then `LANG`, and `LANGUAGE` as a list of preferences on
+top (it is ignored in the `C` locale). Any other language, or none, is
+English.
+
+```sh
+LANG=fi_FI.UTF-8 yubihelper agent -D
+```
+
+An agent started with `eval $(yubihelper agent)` takes the language of
+that terminal and keeps it; a running agent does not follow the terminals of
+the `ssh` commands that use it. Log messages and errors on the command line
+are always in English. A dialog program of your own gets the language of the
+text in `YKH_LANG` (`en`, `ru`, `fi`).
+
 ## Configuration
 
-`~/.config/yubikey-helper/config.toml`, every key is optional:
+`~/.config/yubihelper/config.toml`, every key is optional:
 
 ```toml
-socket = "~/.yubikey-helper/agent.sock"
+socket = "~/.yubihelper/agent.sock"
 serial = 12345678        # which YubiKey, when several are connected
 slots = ["9a"]           # default: every slot that has a certificate
 pin_cache_ttl = 3600     # seconds since the PIN was typed; absent: until exit or `ssh-add -D`; 0: ask every time
 
 [dialog]
-# The process must stay alive while the dialog is shown and exit by itself only
-# when the user dismisses it. {title} and {text} are substituted; the same
-# values are in the YKH_TITLE and YKH_TEXT environment variables.
+# Default: the built-in dialog. Another program can be used instead. It must
+# stay alive while the dialog is shown and exit by itself only when the user
+# dismisses it. {title} and {text} are substituted; the same values are in the
+# YKH_TITLE and YKH_TEXT environment variables, the mark in YKH_MARK.
 command = ["zenity", "--info", "--no-markup", "--title={title}", "--text={text}", "--ok-label=Отмена"]
+pin = "builtin"          # or "pinentry": the system pinentry program
 touch_delay_ms = 250     # for keys with the "cached" touch policy
 
 [hosts]
@@ -123,7 +241,7 @@ The dialog states the timeout. The key does not report it, so the agent starts
 with the 15 seconds Yubico documents and replaces them with what it measures
 the first time a request is left untouched.
 
-This was measured with `yubikey-helper probe cancel --strategy <name>` on a
+This was measured with `yubihelper probe cancel --strategy <name>` on a
 YubiKey 5 with firmware 5.8.0 (Ubuntu 26.04, pcsc-lite). Each run starts a
 signature, lets the key blink for three seconds and applies one strategy:
 
@@ -146,8 +264,17 @@ are harmless and stay in `probe` for checking another key or firmware.
 - SSH user certificates are not offered.
 - YubiKey 5 or newer: the serial number is read with a command older
   firmware does not have.
-- Linux is what it is tested on. The macOS defaults (`osascript` dialog, socket
-  under `~/.yubikey-helper`) are in `src/platform.rs` and have never been run.
+- The built-in dialogs are ordinary windows. Unlike `pinentry-gnome3`, whose
+  prompt belongs to the desktop shell, another program can imitate or cover
+  them. Set `pin = "pinentry"` to have the PIN asked that way.
+- The dialogs are checked in a real window on X11 only. The window is created
+  with the size its text needs, and the buttons stay at its bottom edge whatever
+  size the window system gives it. They have no frame of the window system: the
+  title bar is drawn by the dialog and has only a close button.
+- Emoji are in colour when the system has the Noto Color Emoji font, otherwise
+  in one colour from the font that comes with the program.
+- Linux is what it is tested on. The macOS defaults (socket under
+  `~/.yubihelper`) are in `src/platform.rs` and have never been run.
 
 ## Tests
 
@@ -157,7 +284,11 @@ cargo test
 
 `tests/agent.rs` runs the agent with a software token and a script in place of
 the dialog against the real `ssh`, `ssh-add`, `ssh-keygen` and a throwaway
-`sshd`. `tests/process.rs` starts the real binary and checks what the kernel
-lets its parent do to it. The commands sent to the card are checked byte by
+`sshd`, including the marks through `Match exec`. `tests/ui.rs` drives the
+built-in dialogs without a window; with `YKH_SNAPSHOT_DIR=<dir>` it also
+draws them to PNG files. `tests/process.rs` starts the real binary and checks what the kernel
+lets its parent do to it. `tests/cli.rs` starts it the way `ssh-agent` is
+started: in the background, through `eval` in a shell, with `-k`, and around a
+command. The commands sent to the card are checked byte by
 byte against a scripted card in `src/token/card.rs`. Nothing in the test suite
 touches a YubiKey: the PC/SC connection and `probe` are only exercised by hand.

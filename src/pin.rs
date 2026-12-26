@@ -1,5 +1,7 @@
 //! Asking for the PIV PIN and remembering it.
 
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -7,12 +9,111 @@ use pinentry::PassphraseInput;
 use secrecy::ExposeSecret;
 use zeroize::Zeroizing;
 
+use crate::i18n::Lang;
+use crate::platform;
+use crate::prompt::Text;
 use crate::token::TokenError;
 
 pub type Pin = Zeroizing<String>;
 
 /// How long the PIN prompt waits for an answer.
 const PROMPT_TIMEOUT_SECS: u16 = 120;
+
+/// How often a running PIN dialog is checked on.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Exit status of a PIN dialog that the user cancelled.
+pub const EXIT_CANCELLED: i32 = 1;
+
+/// How the user is asked for the PIN.
+#[derive(Clone, Debug)]
+pub enum PinEntry {
+    /// A program that gets the text in `YKH_TITLE`, `YKH_TEXT`, `YKH_LANG` and
+    /// `YKH_MARK`, prints the PIN and exits with 0, or exits with
+    /// [`EXIT_CANCELLED`]. The built-in dialog is one.
+    Program(Vec<String>),
+    /// The system pinentry program.
+    Pinentry,
+}
+
+impl PinEntry {
+    /// The dialog that is part of this program.
+    pub fn builtin() -> Self {
+        Self::Program(platform::builtin_dialog("pin"))
+    }
+
+    /// Asks for the PIN. `abandoned` is watched meanwhile: once it says the
+    /// request is gone, the dialog is closed.
+    pub fn ask(&self, text: &Text, abandoned: &dyn Fn() -> bool) -> Result<Pin, TokenError> {
+        match self {
+            Self::Program(command) => ask_program(command, text, abandoned),
+            // pinentry shows one text; it cannot be closed from here.
+            Self::Pinentry => ask(&text.body, None, text.lang),
+        }
+    }
+}
+
+fn ask_program(
+    command: &[String],
+    text: &Text,
+    abandoned: &dyn Fn() -> bool,
+) -> Result<Pin, TokenError> {
+    let failed = |what: &str| TokenError::Device(format!("PIN dialog: {what}"));
+    let (program, args) = command.split_first().ok_or_else(|| failed("no command"))?;
+    let mut child = Command::new(program)
+        .args(args)
+        .env("YKH_TITLE", &text.title)
+        .env("YKH_TEXT", &text.body)
+        .env("YKH_MARK", text.mark.as_deref().unwrap_or_default())
+        .env("YKH_LANG", text.lang.code())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| failed(&e.to_string()))?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => return Err(failed(&e.to_string())),
+        }
+        let gone = abandoned();
+        if gone || started.elapsed() > Duration::from_secs(PROMPT_TIMEOUT_SECS.into()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if gone {
+                TokenError::Abandoned
+            } else {
+                TokenError::PinCancelled
+            });
+        }
+        std::thread::sleep(POLL);
+    };
+    match status.code() {
+        Some(0) => {}
+        Some(EXIT_CANCELLED) => return Err(TokenError::PinCancelled),
+        _ => return Err(failed(&format!("ended with {status}"))),
+    }
+    // A PIN is a few bytes: it was waiting in the pipe when the dialog exited.
+    let mut buffer = Zeroizing::new([0u8; 64]);
+    let mut len = 0;
+    if let Some(mut output) = child.stdout.take() {
+        while len < buffer.len() {
+            match output.read(&mut buffer[len..]) {
+                Ok(0) => break,
+                Ok(n) => len += n,
+                Err(e) => return Err(failed(&e.to_string())),
+            }
+        }
+    }
+    let pin = std::str::from_utf8(&buffer[..len])
+        .map_err(|_| failed("the answer is not text"))?
+        .trim_end_matches(['\r', '\n']);
+    if pin.is_empty() {
+        return Err(TokenError::PinCancelled);
+    }
+    Ok(Zeroizing::new(pin.to_owned()))
+}
 
 /// Keeps the PIN in memory so that the user types it once, not per signature.
 ///
@@ -70,7 +171,7 @@ impl PinCache {
 }
 
 /// Asks the user for the PIN through the system pinentry program.
-pub fn ask(description: &str, error: Option<&str>) -> Result<Pin, TokenError> {
+pub fn ask(description: &str, error: Option<&str>, lang: Lang) -> Result<Pin, TokenError> {
     let mut input = PassphraseInput::with_default_binary()
         .ok_or_else(|| TokenError::Device("no pinentry program found in PATH".into()))?;
     input
@@ -78,7 +179,7 @@ pub fn ask(description: &str, error: Option<&str>) -> Result<Pin, TokenError> {
         .with_description(description)
         .with_prompt("PIN:")
         // An empty answer is asked again without bothering the device.
-        .required("PIN не может быть пустым")
+        .required(lang.texts().pin_empty)
         // An unanswered prompt must not hold the device forever.
         .with_timeout(PROMPT_TIMEOUT_SECS);
     if let Some(error) = error {

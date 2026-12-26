@@ -24,11 +24,24 @@ pub struct Config {
     pub hosts: HostsConfig,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PinDialog {
+    /// The dialog that is part of this program.
+    Builtin,
+    /// The system pinentry program.
+    Pinentry,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DialogConfig {
-    /// Dialog command, see `platform::default_dialog_command`. An empty list disables the dialog.
+    /// Program shown while the key waits for a touch; it gets the text in
+    /// `YKH_TITLE`, `YKH_TEXT` and `YKH_MARK` and is killed when the wait is
+    /// over. Default: the built-in dialog. An empty list disables the dialog.
     pub command: Vec<String>,
+    /// How the PIN is asked for.
+    pub pin: PinDialog,
     /// For keys that may or may not need a touch: how long a signature may
     /// take before the dialog is shown.
     pub touch_delay_ms: u64,
@@ -37,7 +50,8 @@ pub struct DialogConfig {
 impl Default for DialogConfig {
     fn default() -> Self {
         Self {
-            command: platform::default_dialog_command(),
+            command: platform::builtin_dialog("touch"),
+            pin: PinDialog::Builtin,
             touch_delay_ms: 250,
         }
     }
@@ -64,7 +78,7 @@ impl Default for HostsConfig {
 impl Config {
     /// Loads `path`, or the default location if it exists, or built-in defaults.
     pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
-        let default_path = platform::home_dir().join(".config/yubikey-helper/config.toml");
+        let default_path = platform::home_dir().join(".config/yubihelper/config.toml");
         let path = match path {
             Some(path) => path,
             None if default_path.exists() => &default_path,
@@ -112,6 +126,17 @@ mod tests {
         assert!(!config.dialog.command.is_empty());
         assert!(config.hosts.resolve_with_ssh);
         assert_eq!(config.pin_cache_ttl(), None);
+    }
+
+    #[test]
+    fn dialogs_are_built_in_unless_configured() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.dialog.pin, PinDialog::Builtin);
+        assert_eq!(config.dialog.command[1..], ["dialog", "touch"]);
+
+        let config: Config = toml::from_str("[dialog]\npin = \"pinentry\"\n").unwrap();
+        assert_eq!(config.dialog.pin, PinDialog::Pinentry);
+        assert!(toml::from_str::<Config>("[dialog]\npin = \"zenity\"\n").is_err());
     }
 
     #[test]

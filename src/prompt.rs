@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use tokio::process::{Child, Command};
 
+use crate::i18n::{Lang, fill};
 use crate::peer::Process;
+use crate::tags::Mark;
 
 /// Everything the user needs to decide whether to touch the key.
 #[derive(Clone, Debug)]
@@ -20,6 +22,10 @@ pub struct Details {
     pub forwarded: bool,
     /// How long the key waits for the touch before giving up.
     pub touch_timeout: Duration,
+    /// The emoji the requesting `ssh` printed in its terminal.
+    pub mark: Mark,
+    /// The language the dialog speaks.
+    pub lang: Lang,
 }
 
 #[derive(Clone, Debug)]
@@ -112,29 +118,98 @@ fn is_invisible(c: char) -> bool {
 pub struct Text {
     pub title: String,
     pub body: String,
+    /// The mark on its own, for a dialog that can make it stand out. The
+    /// body has it as well.
+    pub mark: Option<String>,
+    /// The language of the text, for a dialog with words of its own.
+    pub lang: Lang,
 }
 
+impl Text {
+    fn new(title: &str, lines: Vec<String>, details: &Details) -> Self {
+        Self {
+            title: title.to_string(),
+            body: lines.join("\n"),
+            mark: match &details.mark {
+                Mark::Present(mark) => Some(mark.clone()),
+                Mark::Unused | Mark::Missing => None,
+            },
+            lang: details.lang,
+        }
+    }
+
+    /// The body without the line of the mark, for a dialog that shows the
+    /// mark in its own way.
+    pub fn without_mark_line(body: &str, mark: &str) -> String {
+        let mut dropped = false;
+        body.lines()
+            .filter(|line| {
+                let is_mark_line = !dropped && !mark.is_empty() && line.ends_with(mark);
+                dropped |= is_mark_line;
+                !is_mark_line
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The text of the dialog shown while the key waits for a touch.
 pub fn render(details: &Details) -> Text {
+    let texts = details.lang.texts();
+    let secs = details.touch_timeout.as_secs_f64().round().to_string();
     let mut lines = vec![
-        "Коснись ключа, чтобы разрешить подпись.".to_string(),
+        texts.touch_heading.to_string(),
         // The key cannot be told to stop waiting, so the time it takes is
         // worth knowing before pressing the button.
-        format!(
-            "На касание около {} с. После «Отмены» ключ занят, пока это время не выйдет.",
-            details.touch_timeout.as_secs_f64().round()
-        ),
+        fill(texts.touch_timeout, &[("secs", &secs)]),
         String::new(),
     ];
+    lines.extend(facts(details));
+    Text::new(texts.title_touch, lines, details)
+}
+
+/// The text of the dialog that asks for the PIN: what the device wants,
+/// what went wrong the last time, and the same facts as the touch dialog.
+pub fn render_pin(details: &Details, request: &str, error: Option<&str>) -> Text {
+    let texts = details.lang.texts();
+    let mut lines = vec![request.to_string()];
+    lines.extend(error.map(|error| format!("{}: {error}", texts.warning)));
+    lines.push(String::new());
+    lines.extend(facts(details));
+    Text::new(texts.title_pin, lines, details)
+}
+
+/// Who asks, for what, and with which key.
+fn facts(details: &Details) -> Vec<String> {
+    let texts = details.lang.texts();
+    // What continues a fact stands under its text, past the label.
+    let indent = " ".repeat(texts.who.chars().count());
+    let warning = |text: String| format!("{indent}{}: {text}", texts.warning);
+    let mut lines = Vec::new();
+    match &details.mark {
+        Mark::Present(mark) => lines.push(format!("{}{mark}", texts.mark)),
+        Mark::Missing => lines.push(format!("{}{}", texts.mark, texts.mark_missing)),
+        Mark::Unused => {}
+    }
 
     match details.chain.split_first() {
         Some((client, ancestors)) => {
             let command = |process: &Process| untrusted(&process.display(), MAX_COMMAND_LEN);
-            lines.push(format!("Кто:  {} (pid {})", command(client), client.pid));
+            lines.push(format!(
+                "{}{} (pid {})",
+                texts.who,
+                command(client),
+                client.pid
+            ));
             for parent in ancestors {
-                lines.push(format!("      ← {} (pid {})", command(parent), parent.pid));
+                lines.push(format!(
+                    "{indent}← {} (pid {})",
+                    command(parent),
+                    parent.pid
+                ));
             }
         }
-        None => lines.push("Кто:  процесс не определён".to_string()),
+        None => lines.push(format!("{}{}", texts.who, texts.who_unknown)),
     }
 
     match &details.target {
@@ -145,76 +220,88 @@ pub fn render(details: &Details) -> Text {
         } => {
             let user = untrusted(user, MAX_NAME_LEN);
             let identified = !matches!(host, Host::Unbound | Host::Mismatch);
+            let to = |host: &str| format!("{}{user}@{host}", texts.where_to);
             match host {
                 Host::Named { names, fingerprint } => {
-                    lines.push(format!("Куда: {user}@{}", names.join(", ")));
-                    lines.push(format!("      host key {fingerprint} есть в known_hosts"));
+                    lines.push(to(&names.join(", ")));
+                    lines.push(format!(
+                        "{indent}{}",
+                        fill(texts.host_key_known, &[("fp", fingerprint)])
+                    ));
                 }
                 Host::KnownHashed { fingerprint } => {
-                    lines.push(format!("Куда: {user}@<имя скрыто хэшем>"));
-                    lines.push(format!("      host key {fingerprint} есть в known_hosts"));
+                    lines.push(to(texts.host_hashed));
+                    lines.push(format!(
+                        "{indent}{}",
+                        fill(texts.host_key_known, &[("fp", fingerprint)])
+                    ));
                 }
                 Host::NotKnown { fingerprint } => {
-                    lines.push(format!("Куда: {user}@<неизвестный хост>"));
-                    lines.push(format!(
-                        "      ВНИМАНИЕ: host key {fingerprint} нет в known_hosts"
-                    ));
+                    lines.push(to(texts.host_unknown));
+                    lines.push(warning(fill(
+                        texts.host_key_unknown,
+                        &[("fp", fingerprint)],
+                    )));
                 }
                 Host::Certified {
                     principals,
                     authority,
                 } => {
-                    let names = untrusted(&principals.join(", "), MAX_COMMAND_LEN);
-                    lines.push(format!("Куда: {user}@{names}"));
+                    lines.push(to(&untrusted(&principals.join(", "), MAX_COMMAND_LEN)));
                     lines.push(format!(
-                        "      сертификат хоста подписан доверенным CA {authority}"
+                        "{indent}{}",
+                        fill(texts.cert_trusted, &[("ca", authority)])
                     ));
                 }
                 Host::BadCertificate { authority } => {
-                    lines.push(format!("Куда: {user}@<неизвестный хост>"));
-                    lines.push(format!(
-                        "      ВНИМАНИЕ: сертификат хоста от CA {authority} не прошёл проверку"
-                    ));
+                    lines.push(to(texts.host_unknown));
+                    lines.push(warning(fill(texts.cert_bad, &[("ca", authority)])));
                 }
-                Host::Unbound => {
-                    lines.push(format!("Куда: {user}@<хост не указан клиентом>"));
-                }
+                Host::Unbound => lines.push(to(texts.host_unbound)),
                 Host::Mismatch => {
-                    lines.push(format!("Куда: {user}@<хост не определён>"));
-                    lines.push(
-                        "      ВНИМАНИЕ: клиент заявил другую сессию, чем подписывает".to_string(),
-                    );
+                    lines.push(to(texts.host_mismatch));
+                    lines.push(warning(texts.session_mismatch.to_string()));
                 }
             }
             if identified && !host_is_signed {
-                lines.push("      хост назван клиентом, в самой подписи его нет".to_string());
+                lines.push(format!("{indent}{}", texts.host_unsigned));
             }
         }
         Target::Signature { namespace } => {
             let namespace = untrusted(namespace, MAX_NAME_LEN);
-            lines.push(format!("Что:  подпись данных, namespace «{namespace}»"));
+            lines.push(format!(
+                "{}{}",
+                texts.what,
+                fill(texts.what_signature, &[("ns", &namespace)])
+            ));
         }
         Target::Other { len } => {
-            lines.push(format!("Что:  подпись произвольных данных, {len} байт"));
+            lines.push(format!(
+                "{}{}",
+                texts.what,
+                fill(texts.what_other, &[("len", &len.to_string())])
+            ));
         }
     }
 
     if details.forwarded {
-        lines.push("      ВНИМАНИЕ: запрос пришёл через проброшенный агент".to_string());
+        lines.push(warning(texts.forwarded.to_string()));
     }
 
     lines.push(format!(
-        "Ключ: {} ({})",
-        details.key, details.key_fingerprint
+        "{}{} ({})",
+        texts.key, details.key, details.key_fingerprint
     ));
-
-    Text {
-        title: "YubiKey: коснись ключа".to_string(),
-        body: lines.join("\n"),
-    }
+    lines
 }
 
-/// External program that shows the dialog, see `platform::default_dialog_command`.
+/// Program that shows the touch dialog: the built-in one or the user's own.
+///
+/// The contract: the process stays alive while the dialog is on screen and
+/// exits on its own only when the user dismisses it. `{title}` and `{text}`
+/// are substituted in the arguments; the same values are also passed in the
+/// `YKH_TITLE` and `YKH_TEXT` environment variables, the mark in `YKH_MARK`,
+/// the language of the text (`en`, `ru`, `fi`) in `YKH_LANG`.
 #[derive(Clone, Debug)]
 pub struct Dialog {
     command: Vec<String>,
@@ -236,6 +323,8 @@ impl Dialog {
             .args(self.command[1..].iter().map(substitute))
             .env("YKH_TITLE", &text.title)
             .env("YKH_TEXT", &text.body)
+            .env("YKH_MARK", text.mark.as_deref().unwrap_or_default())
+            .env("YKH_LANG", text.lang.code())
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .spawn()
@@ -262,6 +351,8 @@ mod tests {
             target,
             forwarded: false,
             touch_timeout: Duration::from_millis(14_400),
+            mark: Mark::Unused,
+            lang: Lang::Ru,
         }
     }
 
@@ -395,5 +486,160 @@ mod tests {
     fn empty_command_means_no_dialog() {
         assert!(Dialog::new(vec![]).is_none());
         assert!(Dialog::new(vec!["true".into()]).is_some());
+    }
+
+    fn in_language(lang: Lang) -> Details {
+        Details {
+            lang,
+            mark: Mark::Present("🐢 🍌 🔑".into()),
+            ..details(Target::Login {
+                user: "root".into(),
+                host: Host::NotKnown {
+                    fingerprint: "SHA256:host".into(),
+                },
+                host_is_signed: true,
+            })
+        }
+    }
+
+    #[test]
+    fn dialog_is_in_english_when_asked_to_be() {
+        let text = render(&in_language(Lang::En));
+        assert_eq!(text.title, "YubiKey: touch the key");
+        assert_eq!(text.lang, Lang::En);
+        let lines: Vec<&str> = text.body.lines().collect();
+        assert_eq!(lines[0], "Touch the key to allow the signature.");
+        assert_eq!(
+            lines[1],
+            "About 14 s to touch. After \"Cancel\" the key stays busy until that time runs out."
+        );
+        assert_eq!(lines[3], "Mark:  🐢 🍌 🔑");
+        assert!(lines[4].starts_with("Who:   "), "{}", lines[4]);
+        let rest = lines.iter().position(|l| l.starts_with("Where: ")).unwrap();
+        assert_eq!(
+            lines[rest..],
+            [
+                "Where: root@<unknown host>",
+                "       WARNING: host key SHA256:host is not in known_hosts",
+                "Key:   YubiKey #1 PIV 9a (SHA256:key)",
+            ]
+        );
+    }
+
+    #[test]
+    fn dialog_is_in_finnish_when_asked_to_be() {
+        let text = render(&in_language(Lang::Fi));
+        assert_eq!(text.title, "YubiKey: kosketa avainta");
+        let lines: Vec<&str> = text.body.lines().collect();
+        assert_eq!(lines[0], "Kosketa avainta salliaksesi allekirjoituksen.");
+        assert_eq!(lines[3], "Merkki: 🐢 🍌 🔑");
+        assert!(lines[4].starts_with("Kuka:   "), "{}", lines[4]);
+        let rest = lines
+            .iter()
+            .position(|l| l.starts_with("Minne:  "))
+            .unwrap();
+        assert_eq!(
+            lines[rest..],
+            [
+                "Minne:  root@<tuntematon palvelin>",
+                "        VAROITUS: host key SHA256:host puuttuu known_hosts:sta",
+                "Avain:  YubiKey #1 PIV 9a (SHA256:key)",
+            ]
+        );
+    }
+
+    #[test]
+    fn pin_dialog_warns_in_the_language_of_the_dialog() {
+        for (lang, title, warning) in [
+            (Lang::En, "YubiKey: PIN", "WARNING: wrong"),
+            (Lang::Ru, "YubiKey: PIN", "ВНИМАНИЕ: wrong"),
+            (Lang::Fi, "YubiKey: PIN", "VAROITUS: wrong"),
+        ] {
+            let text = render_pin(&in_language(lang), "request", Some("wrong"));
+            assert_eq!(text.title, title);
+            let lines: Vec<&str> = text.body.lines().collect();
+            assert_eq!(lines[..2], ["request", warning], "{lang:?}");
+        }
+    }
+
+    /// No text of one language shows up in a dialog of another.
+    #[test]
+    fn dialog_does_not_mix_languages() {
+        let cyrillic = |text: &str| {
+            text.chars()
+                .any(|c| ('а'..='я').contains(&c.to_ascii_lowercase()) || ('А'..='я').contains(&c))
+        };
+        for target in [
+            Target::Signature {
+                namespace: "git".into(),
+            },
+            Target::Other { len: 5 },
+            Target::Login {
+                user: "u".into(),
+                host: Host::Unbound,
+                host_is_signed: false,
+            },
+            Target::Login {
+                user: "u".into(),
+                host: Host::Mismatch,
+                host_is_signed: false,
+            },
+            Target::Login {
+                user: "u".into(),
+                host: Host::KnownHashed {
+                    fingerprint: "f".into(),
+                },
+                host_is_signed: false,
+            },
+            Target::Login {
+                user: "u".into(),
+                host: Host::BadCertificate {
+                    authority: "a".into(),
+                },
+                host_is_signed: true,
+            },
+            Target::Login {
+                user: "u".into(),
+                host: Host::Certified {
+                    principals: vec!["h".into()],
+                    authority: "a".into(),
+                },
+                host_is_signed: true,
+            },
+        ] {
+            for lang in [Lang::En, Lang::Fi] {
+                let mut details = Details {
+                    lang,
+                    mark: Mark::Missing,
+                    forwarded: true,
+                    ..details(target.clone())
+                };
+                details.chain.clear();
+                for text in [render(&details), render_pin(&details, "r", Some("e"))] {
+                    assert!(
+                        !cyrillic(&text.body) && !cyrillic(&text.title),
+                        "{lang:?}: {}",
+                        text.body
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn line_of_the_mark_can_be_left_out_whatever_the_language() {
+        for lang in Lang::ALL {
+            let text = render(&in_language(lang));
+            let mark = text.mark.clone().unwrap();
+            let without = Text::without_mark_line(&text.body, &mark);
+            assert!(!without.contains(&mark), "{lang:?}");
+            assert_eq!(
+                without.lines().count(),
+                text.body.lines().count() - 1,
+                "{lang:?}"
+            );
+            // Without a mark nothing is left out.
+            assert_eq!(Text::without_mark_line(&text.body, ""), text.body);
+        }
     }
 }
