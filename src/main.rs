@@ -260,6 +260,7 @@ fn agent_settings(config: &Config, lang: Lang) -> Settings {
         },
         touch_delay: Duration::from_millis(config.dialog.touch_delay_ms),
         known_hosts: config.known_hosts(),
+        ssh_configs: config.ssh_configs(),
         certificates: config.certificates(),
         resolve_with_ssh: config.hosts.resolve_with_ssh,
         lang,

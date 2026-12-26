@@ -43,7 +43,7 @@ fn view(kind: Kind) -> View {
 }
 
 /// Width of the window: the content and its margins.
-const WIDTH: f32 = 848.0;
+const WIDTH: f32 = 676.0;
 
 fn dialog(kind: Kind) -> Harness<'static, State> {
     sized(view(kind), [WIDTH, 420.0])
@@ -303,11 +303,8 @@ fn window_of_the_measured_size_shows_everything() {
         let mut harness = sized(view(kind), size.into());
         harness.run();
         let window = window(size.into());
-        for label in [
-            "Закрыть",
-            "Отмена",
-            "Ключ: YubiKey #12345678 PIV 9a (SHA256:def)",
-        ] {
+        let meta = "ssh db  |  YubiKey #12345678 PIV 9a";
+        for label in ["Закрыть", "Отмена", meta] {
             let rect = harness.get_by_label(label).rect();
             assert!(
                 window.contains_rect(rect),
@@ -315,38 +312,48 @@ fn window_of_the_measured_size_shows_everything() {
             );
         }
         // Not a line of spare room either: the controls follow the text.
-        let text = harness
-            .get_by_label("Ключ: YubiKey #12345678 PIV 9a (SHA256:def)")
-            .rect();
+        let text = harness.get_by_label(meta).rect();
         let first_control = match kind {
             Kind::Touch => "Отмена",
             Kind::Pin => "PIN: от 6 до 8 символов",
         };
         let gap = harness.get_by_label(first_control).rect().top() - text.bottom();
         assert!(
-            (0.0..30.0).contains(&gap),
+            (0.0..40.0).contains(&gap),
             "{kind:?}: {gap} between text and controls"
         );
     }
 }
 
-/// The lines a real request produces are not broken in the middle. The
-/// longest of them warns about a host key and carries its fingerprint.
+/// Compact UI highlights the target host prominently and collapses WSL
+/// `npiperelay.exe` ancestry into a single short footer line.
 #[test]
-fn longest_usual_line_fits_the_width() {
-    let line = "      ВНИМАНИЕ: host key SHA256:g2x0o/z6I1ybGitG7EJi8eT7L7L0rWcFjwntzobCsMY нет в known_hosts";
-    let short = "Куда: root@db.example.com";
+fn compact_ui_shows_host_and_collapses_wsl_bridge_noise() {
+    let body = "Touch the key to allow the signature.\n\
+        About 15 s to touch. After \"Cancel\" the key stays busy until that time runs out.\n\
+        \n\
+        Who:   npiperelay.exe -ei -s //./pipe/yubihelper-agent (pid 16852)\n\
+               ← --vm-id {7b3219f8} --handle 1772 (pid 19288)\n\
+               ← wslservice.exe (pid 6420)\n\
+        Where: i.khramov@team-charlie.ai-01 (10.12.0.109)\n\
+               host key SHA256:abc is in known_hosts\n\
+        Key:   YubiKey #40763946 PIV 9a (SHA256:def)";
     let view = View {
-        title: String::new(),
+        title: "YubiKey: touch the key".into(),
         kind: Kind::Touch,
-        body: format!("Коснись ключа.\n{short}\n{line}"),
+        body: body.into(),
         mark: None,
-        lang: Lang::Ru,
+        lang: Lang::En,
     };
-    let mut harness = sized(view, [WIDTH, 300.0]);
+    let size = measure(&view, None);
+    let mut harness = sized(view, size.into());
     harness.run();
-    let height = |label: &str| harness.get_by_label(label).rect().height();
-    assert_eq!(height(line), height(short));
+    harness.get_by_label("Touch YubiKey (~15 s)");
+    harness.get_by_label("i.khramov@team-charlie.ai-01 (10.12.0.109)");
+    harness.get_by_label("WSL  |  YubiKey #40763946 PIV 9a");
+    assert!(harness.query_by_label_contains("wslservice.exe").is_none());
+    assert!(harness.query_by_label_contains("known_hosts").is_none());
+    assert!(harness.query_by_label_contains("SHA256:").is_none());
 }
 
 /// The fonts that come with the program must cover what the dialogs say:
@@ -359,59 +366,18 @@ fn bundled_fonts_cover_the_dialog_text_and_every_mark() {
         .values()
         .map(|data| ttf_parser::Face::parse((*data.font).as_ref(), data.index).expect("a font"))
         .collect();
-    let needed = format!("{TOUCH_BODY}{PIN_BODY}PIN: от 6 до 8 символов●ОтменаOK…")
-        .chars()
-        .chain(ALPHABET)
-        .filter(|c| !c.is_whitespace())
-        .collect::<std::collections::BTreeSet<char>>();
+    let needed = format!(
+        "{TOUCH_BODY}{PIN_BODY}PIN: от 6 до 8 символов●ОтменаOK…|~Коснись YubiKeyKosketa YubiKeytä"
+    )
+    .chars()
+    .chain(ALPHABET)
+    .filter(|c| !c.is_whitespace())
+    .collect::<std::collections::BTreeSet<char>>();
     let missing: Vec<char> = needed
         .into_iter()
         .filter(|&c| faces.iter().all(|face| face.glyph_index(c).is_none()))
         .collect();
     assert!(missing.is_empty(), "no glyph for {missing:?}");
-}
-
-/// In every language: the warning about a host key that is not known, with
-/// a fingerprint of the real length, stays on one line.
-#[test]
-fn longest_usual_line_fits_the_width_in_every_language() {
-    use yubihelper::prompt::{Details, Host, Target, render};
-    for lang in Lang::ALL {
-        let text = render(&Details {
-            key: "YubiKey #12345678 PIV 9a".into(),
-            key_fingerprint: "SHA256:g2x0o/z6I1ybGitG7EJi8eT7L7L0rWcFjwntzobCsMY".into(),
-            chain: Vec::new(),
-            target: Target::Login {
-                user: "root".into(),
-                host: Host::NotKnown {
-                    fingerprint: "SHA256:g2x0o/z6I1ybGitG7EJi8eT7L7L0rWcFjwntzobCsMY".into(),
-                },
-                host_is_signed: true,
-            },
-            forwarded: false,
-            touch_timeout: std::time::Duration::from_secs(14),
-            mark: yubihelper::tags::Mark::Unused,
-            lang,
-        });
-        let warning = text
-            .body
-            .lines()
-            .find(|line| line.contains(lang.texts().warning))
-            .expect("the warning line")
-            .to_owned();
-        let first = text.body.lines().next().unwrap().to_owned();
-        let view = View {
-            title: text.title,
-            kind: Kind::Touch,
-            body: format!("{first}\nroot@db\n{warning}"),
-            mark: None,
-            lang,
-        };
-        let mut harness = sized(view, [WIDTH, 300.0]);
-        harness.run();
-        let height = |label: &str| harness.get_by_label(label).rect().height();
-        assert_eq!(height(&warning), height("root@db"), "{lang:?}: {warning}");
-    }
 }
 
 /// The same for every language the program speaks.

@@ -4,7 +4,8 @@
 //! key cannot be turned back into a name. A hashed entry can only confirm a
 //! candidate name taken from elsewhere, here from the client's command line.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
@@ -369,6 +370,281 @@ fn split_host_port(arg: &str) -> (String, Option<String>) {
     }
 }
 
+const MAX_INCLUDE_DEPTH: usize = 4;
+
+/// Host names and aliases extracted from OpenSSH config files.
+///
+/// Used to confirm hashed `known_hosts` entries even when the agent cannot see
+/// the `ssh` command line (for example, through a WSL `npiperelay` bridge),
+/// and to label raw IPs with the `Host` alias from the user's config.
+#[derive(Clone, Debug, Default)]
+pub struct SshConfigHosts {
+    candidates: Vec<String>,
+    /// Lowercased `HostName` (or `[HostName]:port`) -> concrete `Host` aliases.
+    aliases_by_target: HashMap<String, Vec<String>>,
+}
+
+impl SshConfigHosts {
+    /// Loads `ssh_configs` plus any sibling `config` file next to each path in
+    /// `known_hosts`. Missing or unreadable files are skipped.
+    pub fn load(ssh_configs: &[PathBuf], known_hosts: &[PathBuf]) -> Self {
+        let mut files: Vec<PathBuf> = ssh_configs.to_vec();
+        for kh in known_hosts {
+            if let Some(parent) = kh.parent() {
+                let sibling = parent.join("config");
+                if !files.contains(&sibling) {
+                    files.push(sibling);
+                }
+            }
+        }
+        let mut out = Self::default();
+        let mut visited = HashSet::new();
+        for file in files {
+            out.parse_file(&file, &mut visited, 0);
+        }
+        out.candidates.sort();
+        out.candidates.dedup();
+        out
+    }
+
+    pub fn candidates(&self) -> &[String] {
+        &self.candidates
+    }
+
+    /// Adds the `Host` alias from `ssh_config` when `known_hosts` matched a
+    /// raw address or `HostName` that maps to 1 or 2 aliases.
+    pub fn enrich(&self, names: &[String]) -> Vec<String> {
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let key = name.to_ascii_lowercase();
+            let aliases = self.aliases_by_target.get(&key);
+            if let Some(aliases) = aliases
+                && (1..=2).contains(&aliases.len())
+                && !aliases
+                    .iter()
+                    .any(|a| names.iter().any(|n| n.eq_ignore_ascii_case(a)))
+            {
+                out.push(format!("{} ({name})", aliases.join(", ")));
+            } else {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+
+    fn parse_file(&mut self, path: &Path, visited: &mut HashSet<PathBuf>, depth: usize) {
+        if depth > MAX_INCLUDE_DEPTH || !visited.insert(path.to_path_buf()) {
+            return;
+        }
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let includes = self.parse_str(&content);
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        for pattern in includes {
+            for target in resolve_include_pattern(base_dir, &pattern) {
+                self.parse_file(&target, visited, depth + 1);
+            }
+        }
+    }
+
+    /// Parses one config file's text and returns any `Include` patterns found.
+    pub fn parse_str(&mut self, content: &str) -> Vec<String> {
+        let mut includes = Vec::new();
+        let mut block = HostBlock::default();
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((keyword, value)) = split_config_kv(line) else {
+                continue;
+            };
+            match keyword.to_ascii_lowercase().as_str() {
+                "include" => {
+                    for word in split_config_words(value) {
+                        if !word.is_empty() {
+                            includes.push(word);
+                        }
+                    }
+                }
+                "host" => {
+                    self.finish_block(&mut block);
+                    block.aliases = split_config_words(value)
+                        .into_iter()
+                        .filter(|p| {
+                            !p.is_empty()
+                                && !p.starts_with('!')
+                                && !p.contains('*')
+                                && !p.contains('?')
+                        })
+                        .collect();
+                }
+                "match" => {
+                    self.finish_block(&mut block);
+                }
+                "hostname" if block.hostname.is_none() => {
+                    block.hostname = split_config_words(value).into_iter().next();
+                }
+                "hostkeyalias" if block.hostkeyalias.is_none() => {
+                    block.hostkeyalias = split_config_words(value).into_iter().next();
+                }
+                "port" if block.port.is_none() => {
+                    block.port = split_config_words(value)
+                        .into_iter()
+                        .next()
+                        .filter(|p| is_port(p));
+                }
+                _ => {}
+            }
+        }
+        self.finish_block(&mut block);
+        includes
+    }
+
+    fn finish_block(&mut self, block: &mut HostBlock) {
+        let aliases = std::mem::take(&mut block.aliases);
+        let hostname = block.hostname.take();
+        let hostkeyalias = block.hostkeyalias.take();
+        let port = block.port.take();
+
+        let mut hosts = Vec::new();
+        hosts.extend(aliases.iter().cloned());
+        if let Some(h) = &hostname
+            && !h.contains('%')
+        {
+            hosts.push(h.clone());
+        }
+        if let Some(h) = &hostkeyalias
+            && !h.contains('%')
+        {
+            hosts.push(h.clone());
+        }
+        let ports: Vec<String> = port.iter().cloned().collect();
+        self.candidates.extend(with_ports(&hosts, &ports));
+
+        if let Some(h) = hostname.filter(|h| !h.contains('%')) {
+            let concrete: Vec<String> = aliases
+                .into_iter()
+                .filter(|a| !a.eq_ignore_ascii_case(&h))
+                .collect();
+            if !concrete.is_empty() {
+                for target in with_ports(&[h], &ports) {
+                    let entry = self
+                        .aliases_by_target
+                        .entry(target.to_ascii_lowercase())
+                        .or_default();
+                    for alias in &concrete {
+                        if !entry.iter().any(|e| e.eq_ignore_ascii_case(alias)) {
+                            entry.push(alias.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct HostBlock {
+    aliases: Vec<String>,
+    hostname: Option<String>,
+    hostkeyalias: Option<String>,
+    port: Option<String>,
+}
+
+fn split_config_kv(line: &str) -> Option<(&str, &str)> {
+    let idx = line.find(|c: char| c.is_whitespace() || c == '=')?;
+    let key = &line[..idx];
+    let rest = line[idx..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+    (!key.is_empty() && !rest.is_empty()).then_some((key, rest))
+}
+
+fn split_config_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for ch in input.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => break,
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// Resolves an OpenSSH `Include` pattern relative to `base_dir` (the `.ssh`
+/// directory containing the config), supporting `*` / `?` on the filename and
+/// WSL UNC roots (`//wsl.localhost/<distro>` / `\\wsl$\<distro>`).
+fn resolve_include_pattern(base_dir: &Path, pattern: &str) -> Vec<PathBuf> {
+    let resolved = if let Some(rest) = pattern.strip_prefix("~/") {
+        // Parent of `~/.ssh` is the user's home directory for that config.
+        let home = base_dir
+            .file_name()
+            .is_some_and(|n| n == ".ssh")
+            .then(|| base_dir.parent())
+            .flatten()
+            .unwrap_or(base_dir);
+        home.join(rest)
+    } else if let Some(rest) = pattern.strip_prefix('/') {
+        if let Some(wsl_root) = wsl_unc_root(base_dir) {
+            wsl_root.join(rest)
+        } else {
+            PathBuf::from(pattern)
+        }
+    } else {
+        base_dir.join(pattern)
+    };
+
+    let Some(file_name) = resolved.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    if !file_name.contains('*') && !file_name.contains('?') {
+        return vec![resolved];
+    }
+    let Some(dir) = resolved.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut matched: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| wildcard_matches(file_name, name))
+        })
+        .collect();
+    matched.sort();
+    matched
+}
+
+/// Extracts `//wsl.localhost/<distro>` or `\\wsl$\<distro>` if `path` lives on
+/// a WSL share.
+fn wsl_unc_root(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_string_lossy();
+    let normalized = raw.replace('\\', "/");
+    for prefix in ["//wsl.localhost/", "//wsl$/"] {
+        if let Some(rest) = normalized.strip_prefix(prefix) {
+            let distro = rest.split('/').next().filter(|d| !d.is_empty())?;
+            return Some(PathBuf::from(format!("{prefix}{distro}")));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +857,39 @@ mod tests {
         assert_eq!(
             target("ssh -J admin@jump1:2201,jump2 -o HostKeyAlias=db-alias db").hosts,
             names(&["jump1", "jump2", "db-alias", "db"])
+        );
+    }
+
+    #[test]
+    fn ssh_config_hosts_resolves_hashed_known_hosts_and_enriches_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh_dir = dir.path().join(".ssh");
+        let extra = ssh_dir.join("config.d");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Include config.d/*\n\nHost *\n  User admin\n",
+        )
+        .unwrap();
+        std::fs::write(
+            extra.join("work.conf"),
+            "Host team-charlie.ai-01\n  HostName 10.12.0.109\n  Port 2222\n",
+        )
+        .unwrap();
+        let kh_path = ssh_dir.join("known_hosts");
+        let hashed_line = format!(
+            "{} {KEY_A}\n",
+            hashed("[10.12.0.109]:2222", b"salt-salt-salt-salt!")
+        );
+        std::fs::write(&kh_path, &hashed_line).unwrap();
+
+        let cfg = SshConfigHosts::load(&[], std::slice::from_ref(&kh_path));
+        let known = HostKeys::load(&[kh_path]);
+        let found = known.lookup(&key(KEY_A), cfg.candidates());
+        assert_eq!(found, HostMatch::Named(names(&["[10.12.0.109]:2222"])));
+        assert_eq!(
+            cfg.enrich(&names(&["[10.12.0.109]:2222"])),
+            names(&["team-charlie.ai-01 ([10.12.0.109]:2222)"])
         );
     }
 }

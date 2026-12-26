@@ -30,7 +30,7 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tokio_util::sync::CancellationToken;
 
 use crate::hostcert;
-use crate::hosts::{ClientTarget, HostKeys, HostMatch};
+use crate::hosts::{ClientTarget, HostKeys, HostMatch, SshConfigHosts};
 use crate::i18n::Lang;
 use crate::locked;
 use crate::peer::{self, Process};
@@ -88,6 +88,9 @@ pub struct Settings {
     /// dialog is shown.
     pub touch_delay: Duration,
     pub known_hosts: Vec<PathBuf>,
+    /// Optional OpenSSH config files consulted alongside sibling `config` files
+    /// next to `known_hosts` to unhash host names and display `Host` aliases.
+    pub ssh_configs: Vec<PathBuf>,
     /// User certificate files to offer alongside the token's keys.
     pub certificates: Vec<PathBuf>,
     pub resolve_with_ssh: bool,
@@ -645,13 +648,25 @@ impl Agent {
             .map(|client| ClientTarget::from_cmdline(&client.cmdline))
             .unwrap_or_default();
         let mut candidates = target.candidates();
+        let ssh_configs = self.settings.ssh_configs.clone();
+        let known_hosts = self.settings.known_hosts.clone();
+        let config_hosts = spawn_blocking(move || SshConfigHosts::load(&ssh_configs, &known_hosts))
+            .await
+            .unwrap_or_default();
         let mut found = known.lookup(key, &candidates);
+        if found == HostMatch::KnownHashed {
+            candidates.extend(config_hosts.candidates().iter().cloned());
+            found = known.lookup(key, &candidates);
+        }
         if found == HostMatch::KnownHashed && self.settings.resolve_with_ssh {
             candidates.extend(target.resolved_candidates().await);
             found = known.lookup(key, &candidates);
         }
         match found {
-            HostMatch::Named(names) => Host::Named { names, fingerprint },
+            HostMatch::Named(names) => Host::Named {
+                names: config_hosts.enrich(&names),
+                fingerprint,
+            },
             HostMatch::KnownHashed => Host::KnownHashed { fingerprint },
             HostMatch::Unknown => Host::NotKnown { fingerprint },
         }
@@ -1334,6 +1349,7 @@ mod tests {
                 pin: PinEntry::builtin(),
                 touch_delay: Duration::ZERO,
                 known_hosts: Vec::new(),
+                ssh_configs: Vec::new(),
                 certificates: Vec::new(),
                 resolve_with_ssh: false,
                 lang: Lang::En,

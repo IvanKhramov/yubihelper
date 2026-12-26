@@ -215,6 +215,7 @@ impl Harness {
             pin: PinEntry::Program(vec![path("pin-dialog").to_string_lossy().into_owned()]),
             touch_delay: Duration::from_millis(100),
             known_hosts: vec![path("known_hosts")],
+            ssh_configs: Vec::new(),
             certificates,
             resolve_with_ssh: false,
             // The texts these tests look for are the Russian ones.

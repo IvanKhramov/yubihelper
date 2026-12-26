@@ -88,6 +88,10 @@ impl Default for DialogConfig {
 pub struct HostsConfig {
     /// Files consulted to name a server by its host key.
     pub known_hosts: Vec<PathBuf>,
+    /// Optional OpenSSH config files used to resolve hashed `known_hosts`
+    /// entries and map IPs to `Host` aliases. Sibling `config` files next to
+    /// each `known_hosts` entry are also consulted automatically.
+    pub ssh_configs: Vec<PathBuf>,
     /// Run `ssh -G` to resolve aliases from `ssh_config` into host names.
     pub resolve_with_ssh: bool,
 }
@@ -96,6 +100,7 @@ impl Default for HostsConfig {
     fn default() -> Self {
         Self {
             known_hosts: vec![PathBuf::from("~/.ssh/known_hosts")],
+            ssh_configs: Vec::new(),
             resolve_with_ssh: true,
         }
     }
@@ -129,6 +134,14 @@ impl Config {
     pub fn known_hosts(&self) -> Vec<PathBuf> {
         self.hosts
             .known_hosts
+            .iter()
+            .map(|p| expand_home(p))
+            .collect()
+    }
+
+    pub fn ssh_configs(&self) -> Vec<PathBuf> {
+        self.hosts
+            .ssh_configs
             .iter()
             .map(|p| expand_home(p))
             .collect()

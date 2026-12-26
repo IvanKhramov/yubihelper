@@ -90,6 +90,7 @@ async fn named_pipe_lists_keys_and_signs() {
             pin: PinEntry::builtin(),
             touch_delay: Duration::ZERO,
             known_hosts: Vec::new(),
+            ssh_configs: Vec::new(),
             certificates: Vec::new(),
             resolve_with_ssh: false,
             lang: Lang::En,
