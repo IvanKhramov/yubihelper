@@ -79,7 +79,7 @@ jobs:
 
   macos:
     name: Test and build on macOS
-    runs-on: macos-15
+    runs-on: macos-14
     env:
       # The oldest macOS that runs on Apple silicon.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
