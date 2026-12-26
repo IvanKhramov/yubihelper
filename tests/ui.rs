@@ -191,7 +191,7 @@ fn dialog_renders_next_hop_destination_for_jump_hosts() {
     harness.run();
     assert!(
         harness
-            .query_by_label_contains("→ prod-app.vm-01 (10.12.0.109)")
+            .query_by_label_contains("-> prod-app.vm-01 (10.12.0.109)")
             .is_some()
     );
 }

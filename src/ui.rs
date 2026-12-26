@@ -717,7 +717,7 @@ fn text_block(ui: &mut egui::Ui, view: &View, summary: &Summary) {
     if let Some(next_hop) = &summary.next_hop {
         ui.add_space(6.0);
         ui.label(
-            RichText::new(format!("→ {next_hop}"))
+            RichText::new(format!("-> {next_hop}"))
                 .size(19.0)
                 .strong()
                 .color(TEXT_PRIMARY),
