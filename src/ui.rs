@@ -173,6 +173,7 @@ struct Summary {
     heading: String,
     timeout_secs: Option<u64>,
     target: Option<String>,
+    next_hop: Option<String>,
     cert: Option<String>,
     git: Option<GitContext>,
     snooze_allowed: bool,
@@ -187,6 +188,7 @@ impl Summary {
         let raw_heading = lines.next().unwrap_or_default().trim();
         let mut timeout: Option<(u64, &'static str)> = None;
         let mut target: Option<String> = None;
+        let mut next_hop: Option<String> = None;
         let mut cert: Option<String> = None;
         let mut raw_who: Option<String> = None;
         let mut parents: Vec<String> = Vec::new();
@@ -205,6 +207,13 @@ impl Summary {
             }
             if let Some(parsed) = extract_timeout(trimmed) {
                 timeout = Some(parsed);
+                continue;
+            }
+            if let Some(val) = trimmed.strip_prefix("Next:") {
+                let value = val.trim();
+                if !value.is_empty() {
+                    next_hop = Some(value.to_owned());
+                }
                 continue;
             }
             if let Some(val) = trimmed.strip_prefix("Cert:") {
@@ -282,6 +291,7 @@ impl Summary {
             heading,
             timeout_secs: timeout.map(|(secs, _)| secs),
             target,
+            next_hop,
             cert,
             git,
             snooze_allowed,
@@ -404,7 +414,7 @@ fn strip_pid_suffix(raw: &str) -> &str {
 }
 
 /// Extracts repository path and read/write direction from an `ssh` command
-/// spawned by `git` (e.g. `git-upload-pack 'team/juliett/krr.git'`).
+/// spawned by `git` (e.g. `git-upload-pack 'org/project/app.git'`).
 fn extract_git_context(raw_who: &str) -> Option<GitContext> {
     let cmd = strip_pid_suffix(raw_who);
     for (needle, is_push) in [("git-receive-pack ", true), ("git-upload-pack ", false)] {
@@ -703,6 +713,15 @@ fn text_block(ui: &mut egui::Ui, view: &View, summary: &Summary) {
             TARGET_OK
         };
         ui.label(RichText::new(target).size(26.0).strong().color(color));
+    }
+    if let Some(next_hop) = &summary.next_hop {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!("→ {next_hop}"))
+                .size(19.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
     }
     if let Some(cert) = &summary.cert {
         ui.add_space(4.0);

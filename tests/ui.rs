@@ -169,6 +169,34 @@ fn touch_dialog_offers_mute_15m_for_git_fetch_and_renders_cert() {
 }
 
 #[test]
+fn dialog_renders_next_hop_destination_for_jump_hosts() {
+    let jump_body = "Touch the key to allow the signature.\n\
+        About 15 s to touch.\n\
+        \n\
+        Who:   ssh bastion.example.com -W 10.12.0.109:22 (pid 101)\n\
+        \x20      ← ssh prod-app.vm-01 -A (pid 100)\n\
+        Where: alice@bastion.example.com (198.51.100.10)\n\
+        Next:  prod-app.vm-01 (10.12.0.109)\n\
+        Key:   YubiKey #12345678 PIV 9a (SHA256:def)";
+    let mut harness = sized(
+        View {
+            title: "YubiKey: touch the key".to_string(),
+            kind: Kind::Touch,
+            body: jump_body.to_string(),
+            mark: None,
+            lang: Lang::En,
+        },
+        [WIDTH, 420.0],
+    );
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("→ prod-app.vm-01 (10.12.0.109)")
+            .is_some()
+    );
+}
+
+#[test]
 fn typed_pin_is_returned_on_enter() {
     let mut harness = dialog(Kind::Pin);
     type_text(&mut harness, "123456");

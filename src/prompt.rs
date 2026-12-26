@@ -26,6 +26,9 @@ pub struct Details {
     pub key_fingerprint: String,
     /// User certificate being used, if any.
     pub cert: Option<CertDetails>,
+    /// Final SSH destination when this request authenticates to a jump/bastion
+    /// host via `ssh -W <host>:<port>`.
+    pub via_destination: Option<String>,
     /// The client process followed by its ancestors.
     pub chain: Vec<Process>,
     pub target: Target,
@@ -361,6 +364,10 @@ fn facts(details: &Details) -> Vec<String> {
         lines.push(warning(texts.forwarded.to_string()));
     }
 
+    if let Some(dest) = &details.via_destination {
+        lines.push(format!("Next:  {}", untrusted(dest, MAX_NAME_LEN)));
+    }
+
     if let Some(cert) = &details.cert {
         let principals = if cert.principals.is_empty() {
             "<any>".to_owned()
@@ -458,6 +465,7 @@ mod tests {
             key: "YubiKey #1 PIV 9a".into(),
             key_fingerprint: "SHA256:key".into(),
             cert: None,
+            via_destination: None,
             chain: vec![process(20, "ssh db"), process(10, "bash")],
             target,
             forwarded: false,

@@ -207,6 +207,73 @@ fn hashed_name_matches(salt: &[u8], hash: &[u8; 20], name: &str) -> bool {
     mac.verify_slice(hash).is_ok()
 }
 
+use crate::peer::Process;
+
+/// Extracts the final destination host when `chain[0]` is an `ssh -W host:port`
+/// jump/bastion proxy command (for example `ProxyCommand ssh bastion -W %h:%p`
+/// or `ProxyJump`).
+///
+/// Prefers the target named by the parent `ssh` command in `chain[1..]`, and
+/// falls back to enriching the `-W` target host/IP via `SshConfigHosts`.
+pub fn jump_destination(chain: &[Process], config_hosts: &SshConfigHosts) -> Option<String> {
+    let forward = extract_w_target(&chain.first()?.cmdline)?;
+    let (dest_host, _) = split_host_port(&forward);
+    if dest_host.is_empty() {
+        return None;
+    }
+
+    for parent in chain.iter().skip(1) {
+        let base = parent
+            .name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&parent.name);
+        if base.eq_ignore_ascii_case("ssh") || base.eq_ignore_ascii_case("ssh.exe") {
+            let parent_target = ClientTarget::from_cmdline(&parent.cmdline);
+            if let Some(alias) = parent_target.hosts.last()
+                && !alias.is_empty()
+                && !alias.eq_ignore_ascii_case(&dest_host)
+            {
+                return Some(format!("{alias} ({dest_host})"));
+            }
+        }
+    }
+
+    let enriched = config_hosts.enrich(std::slice::from_ref(&dest_host));
+    Some(enriched.into_iter().next().unwrap_or(dest_host))
+}
+
+/// Extracts the `<host>:<port>` value of `-W` from an `ssh` command line.
+pub fn extract_w_target(cmdline: &[String]) -> Option<String> {
+    let mut args = cmdline.iter().skip(1);
+    while let Some(arg) = args.next() {
+        let Some(flags) = arg.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            // Positional host name: in OpenSSH options can still follow in some
+            // invocations (e.g. `ssh bastion -W 10.0.0.1:22`), so keep scanning.
+            continue;
+        };
+        if flags == "-" {
+            break;
+        }
+        for (i, flag) in flags.char_indices() {
+            if !SSH_OPTIONS_WITH_VALUE.contains(flag) {
+                continue;
+            }
+            let attached = &flags[i + flag.len_utf8()..];
+            let value = if attached.is_empty() {
+                args.next().map(String::as_str)
+            } else {
+                Some(attached)
+            };
+            if flag == 'W' {
+                return value.map(str::to_owned);
+            }
+            break;
+        }
+    }
+    None
+}
+
 /// What an `ssh` command line says about where it connects.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClientTarget {
@@ -878,7 +945,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             extra.join("work.conf"),
-            "Host team-charlie.ai-01\n  HostName 10.12.0.109\n  Port 2222\n",
+            "Host prod-app.vm-01\n  HostName 10.12.0.109\n  Port 2222\n",
         )
         .unwrap();
         let kh_path = ssh_dir.join("known_hosts");
@@ -894,7 +961,59 @@ mod tests {
         assert_eq!(found, HostMatch::Named(names(&["[10.12.0.109]:2222"])));
         assert_eq!(
             cfg.enrich(&names(&["[10.12.0.109]:2222"])),
-            names(&["team-charlie.ai-01 ([10.12.0.109]:2222)"])
+            names(&["prod-app.vm-01 ([10.12.0.109]:2222)"])
         );
+    }
+
+    #[test]
+    fn jump_destination_extracts_parent_ssh_alias_and_ssh_config_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh_dir = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Host prod-app.vm-01\n  HostName 10.12.0.109\n",
+        )
+        .unwrap();
+        let kh_path = ssh_dir.join("known_hosts");
+        let cfg = SshConfigHosts::load(&[], std::slice::from_ref(&kh_path));
+
+        // 1. With parent `ssh` in chain: shows parent alias + `-W` IP.
+        let with_parent = vec![
+            Process {
+                pid: 20,
+                name: "ssh".into(),
+                cmdline: vec![
+                    "ssh".into(),
+                    "bastion.example.com".into(),
+                    "-W".into(),
+                    "10.12.0.109:22".into(),
+                ],
+            },
+            Process {
+                pid: 10,
+                name: "ssh".into(),
+                cmdline: vec!["ssh".into(), "my-target-vm".into(), "-A".into()],
+            },
+        ];
+        assert_eq!(
+            jump_destination(&with_parent, &cfg).as_deref(),
+            Some("my-target-vm (10.12.0.109)")
+        );
+
+        // 2. Without parent `ssh`: falls back to `ssh_config` alias enrichment.
+        let without_parent = vec![with_parent[0].clone()];
+        assert_eq!(
+            jump_destination(&without_parent, &cfg).as_deref(),
+            Some("prod-app.vm-01 (10.12.0.109)")
+        );
+
+        // 3. Direct non-jump `ssh`: returns None.
+        let direct = vec![Process {
+            pid: 30,
+            name: "ssh".into(),
+            cmdline: vec!["ssh".into(), "bastion.example.com".into()],
+        }];
+        assert_eq!(jump_destination(&direct, &cfg), None);
     }
 }

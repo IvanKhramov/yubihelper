@@ -889,10 +889,29 @@ impl Agent {
             principals: c.principals.clone(),
             remaining: c.remaining_at(now),
         });
+        let via_destination = if matches!(target, Target::Login { .. })
+            && chain
+                .first()
+                .is_some_and(|p| hosts::extract_w_target(&p.cmdline).is_some())
+        {
+            let ssh_configs = settings.ssh_configs.clone();
+            let known_hosts = settings.known_hosts.clone();
+            let chain_clone = chain.clone();
+            spawn_blocking(move || {
+                let config_hosts = SshConfigHosts::load(&ssh_configs, &known_hosts);
+                hosts::jump_destination(&chain_clone, &config_hosts)
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         let details = Details {
             key: key.comment.clone(),
             key_fingerprint: key.key.fingerprint(HashAlg::Sha256).to_string(),
             cert,
+            via_destination,
             chain,
             target,
             forwarded: session.is_forwarded(),
