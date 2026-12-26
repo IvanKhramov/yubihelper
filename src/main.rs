@@ -57,6 +57,17 @@ enum Command {
         #[arg(long)]
         always: bool,
     },
+    /// Bridge a Unix socket (e.g. inside WSL2) to a relay command such as
+    /// `npiperelay.exe`, forwarding the real calling process chain to the host agent.
+    #[cfg(unix)]
+    Bridge {
+        /// Local Unix socket path to listen on; overrides the configuration file.
+        #[arg(short = 'a', long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// Relay command and arguments (e.g. `-- npiperelay.exe -ei -s //./pipe/yubihelper-agent`).
+        #[arg(required = true, trailing_var_arg = true, value_name = "COMMAND")]
+        command: Vec<OsString>,
+    },
     /// Show one of the program's own dialogs; the agent runs this.
     #[command(hide = true)]
     Dialog { kind: DialogKind },
@@ -149,6 +160,8 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        #[cfg(unix)]
+        Command::Bridge { socket, command } => run_bridge(&config, socket, command),
         Command::Probe { command } => probe::run(command, config.serial),
     }
 }
@@ -387,6 +400,40 @@ fn run_agent(
         result
     });
     // A signature may still be waiting for a touch on a blocking thread.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+#[cfg(unix)]
+fn run_bridge(
+    config: &Config,
+    socket: Option<PathBuf>,
+    command: Vec<OsString>,
+) -> anyhow::Result<()> {
+    let path = platform::normalize_socket_path(&socket.unwrap_or_else(|| config.socket_path()))
+        .context("resolving the bridge socket path")?;
+    let listener = agent::bind_std(&path).with_context(|| format!("binding {}", path.display()))?;
+    let socket_file =
+        agent::SocketFile::at(&path).with_context(|| format!("looking at {}", path.display()))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    let result = runtime.block_on(async {
+        let listener = agent::listen(listener)?;
+        log::info!("bridge listening on {}", path.display());
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        let result = tokio::select! {
+            result = agent::serve_bridge(listener, Arc::new(command)) => result.context("bridging"),
+            _ = terminate.recv() => Ok(()),
+            _ = interrupt.recv() => Ok(()),
+            _ = hangup.recv() => Ok(()),
+        };
+        socket_file.remove(&path);
+        result
+    });
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
 }

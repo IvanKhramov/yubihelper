@@ -356,6 +356,34 @@ fn compact_ui_shows_host_and_collapses_wsl_bridge_noise() {
     assert!(harness.query_by_label_contains("SHA256:").is_none());
 }
 
+#[test]
+fn git_repo_parent_process_and_live_countdown_are_shown() {
+    let body = "Touch the key to allow the signature.\n\
+        About 14 s to touch. After \"Cancel\" the key stays busy until that time runs out.\n\
+        \n\
+        Who:   /usr/bin/ssh -o SendEnv=GIT_PROTOCOL git@fox.example.com git-upload-pack 'team/demo/krr.git' (pid 23482)\n\
+               ← git --git-dir /home/u/Work/krr/.git ls-remote --symref -- origin HEAD (pid 23481)\n\
+               ← /home/u/.t3/wsl-runtime/sha256-abc/t3 __process-launcher (pid 2336)\n\
+        Where: git@fox.example.com\n\
+               host key SHA256:abc is in known_hosts\n\
+        Key:   YubiKey #40763946 PIV 9a (SHA256:def)";
+    let view = View {
+        title: "YubiKey: touch the key".into(),
+        kind: Kind::Touch,
+        body: body.into(),
+        mark: None,
+        lang: Lang::En,
+    };
+    let size = measure(&view, None);
+    let mut harness = sized(view, size.into());
+    harness.state_mut().remaining_secs = Some(9.2);
+    harness.run();
+    harness.get_by_label("Touch YubiKey (10 s)");
+    harness.get_by_label("git@fox.example.com");
+    harness.get_by_label("team/demo/krr.git (fetch)");
+    harness.get_by_label("git ls-remote <- t3  |  YubiKey #40763946 PIV 9a");
+}
+
 /// The fonts that come with the program must cover what the dialogs say:
 /// they are all there is on a machine without the system emoji font.
 #[test]

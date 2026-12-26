@@ -142,6 +142,8 @@ impl Attendant for Attending {
 /// State of one client connection.
 struct Session {
     peer_pid: Option<u32>,
+    /// Calling process chain forwarded by `yubihelper bridge` (e.g. from WSL).
+    relayed_chain: Option<Vec<Process>>,
     /// Sessions the client announced with `session-bind@openssh.com`, verified.
     binds: Vec<Bind>,
 }
@@ -227,6 +229,7 @@ impl Agent {
     ) {
         let mut session = Session {
             peer_pid,
+            relayed_chain: None,
             binds: Vec::new(),
         };
         let mut codec = LengthDelimitedCodec::new();
@@ -318,6 +321,21 @@ impl Agent {
                     name: tags::PID_EXTENSION.to_string(),
                     details: std::process::id().to_be_bytes().to_vec().into(),
                 })
+            }
+            Request::Extension(extension) if extension.name == tags::CLIENT_INFO_EXTENSION => {
+                if session.relayed_chain.is_some() {
+                    return Response::Failure;
+                }
+                match tags::decode_client_info(extension.details.as_ref()) {
+                    Some(chain) => {
+                        session.relayed_chain = Some(chain);
+                        Response::Success
+                    }
+                    None => {
+                        log::warn!("malformed client-info extension");
+                        Response::Failure
+                    }
+                }
             }
             Request::Extension(extension) => bind_session(session, &extension),
             // `ssh-add -D`: the keys live on the device, what can be dropped is the PIN.
@@ -535,11 +553,16 @@ impl Agent {
     }
 
     async fn describe(&self, session: &Session, key: &KeyInfo, data: &[u8]) -> Details {
-        let (chain, client) = match session.peer_pid {
-            Some(pid) => spawn_blocking(move || (peer::process_chain(pid), peer::identify(pid)))
-                .await
-                .unwrap_or_default(),
-            None => (Vec::new(), None),
+        let (chain, client) = match &session.relayed_chain {
+            Some(relayed) => (relayed.clone(), None),
+            None => match session.peer_pid {
+                Some(pid) => {
+                    spawn_blocking(move || (peer::process_chain(pid), peer::identify(pid)))
+                        .await
+                        .unwrap_or_default()
+                }
+                None => (Vec::new(), None),
+            },
         };
         let mark = locked(&self.marks).of(client);
         let target = match request::purpose(data) {
@@ -1056,6 +1079,111 @@ impl SocketFile {
 pub fn listen(listener: std::os::unix::net::UnixListener) -> io::Result<UnixListener> {
     listener.set_nonblocking(true)?;
     UnixListener::from_std(listener)
+}
+
+/// Bridges a local Unix socket (for example inside WSL2) to a remote agent
+/// reached through `relay` (such as `npiperelay.exe`), forwarding the real
+/// local process chain via `client-info@yubihelper` before proxying bytes.
+#[cfg(unix)]
+pub async fn serve_bridge(
+    listener: UnixListener,
+    relay: Arc<Vec<std::ffi::OsString>>,
+) -> io::Result<()> {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let relay = relay.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = bridge_connection(stream, &relay).await {
+                        log::debug!("bridge connection ended: {e}");
+                    }
+                });
+            }
+            Err(e) => {
+                log::error!("accepting a bridge connection: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn bridge_connection(stream: UnixStream, relay: &[std::ffi::OsString]) -> io::Result<()> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let peer = stream.peer_cred()?;
+    if !peer_allowed(peer.uid(), platform::user_id()) {
+        log::warn!(
+            "bridge connection of another user (uid {}) refused",
+            peer.uid()
+        );
+        return Ok(());
+    }
+    let chain = match peer.pid().and_then(|pid| u32::try_from(pid).ok()) {
+        Some(pid) => spawn_blocking(move || peer::process_chain(pid))
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let (program, args) = relay
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty relay command"))?;
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("relay stdin unavailable"))?;
+    let mut child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("relay stdout unavailable"))?;
+
+    if !chain.is_empty() {
+        let details = tags::encode_client_info(&chain);
+        let mut msg = vec![tags::AGENTC_EXTENSION];
+        msg.extend_from_slice(&(tags::CLIENT_INFO_EXTENSION.len() as u32).to_be_bytes());
+        msg.extend_from_slice(tags::CLIENT_INFO_EXTENSION.as_bytes());
+        msg.extend_from_slice(&details);
+        child_stdin
+            .write_all(&(msg.len() as u32).to_be_bytes())
+            .await?;
+        child_stdin.write_all(&msg).await?;
+        child_stdin.flush().await?;
+
+        // Drain the single response frame from the remote agent before handing
+        // the stream over to the SSH client.
+        let mut len = [0u8; 4];
+        child_stdout.read_exact(&mut len).await?;
+        let reply_len = u32::from_be_bytes(len) as usize;
+        if reply_len > MAX_MESSAGE_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized bridge handshake reply",
+            ));
+        }
+        let mut discard = vec![0u8; reply_len];
+        child_stdout.read_exact(&mut discard).await?;
+    }
+
+    let (mut client_read, mut client_write) = tokio::io::split(stream);
+    let to_remote = async {
+        let _ = tokio::io::copy(&mut client_read, &mut child_stdin).await;
+        let _ = child_stdin.shutdown().await;
+    };
+    let to_client = async {
+        let _ = tokio::io::copy(&mut child_stdout, &mut client_write).await;
+        let _ = client_write.shutdown().await;
+    };
+    tokio::join!(to_remote, to_client);
+    let _ = child.wait().await;
+    Ok(())
 }
 
 /// A named pipe listener on Windows whose DACL grants access only to the

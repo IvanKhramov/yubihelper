@@ -6,7 +6,7 @@
 //! in the graphics stack stays out of the agent.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Color32, Event, Key, Layout, RichText, Stroke, Vec2, ViewportCommand,
@@ -30,6 +30,7 @@ const MAX_HEIGHT: f32 = 640.0;
 /// How many times a window of the wrong size is asked to change it.
 const MAX_RESIZE_REQUESTS: u32 = 20;
 const CARET_BLINK: Duration = Duration::from_millis(500);
+const COUNTDOWN_TICK: Duration = Duration::from_millis(100);
 
 /// Length of a PIV PIN in bytes. A PIN outside these bounds is not sent: the
 /// card would count it as a wrong attempt.
@@ -43,6 +44,7 @@ const PIN_DOT: &str = "●";
 const BG_BODY: Color32 = Color32::from_rgb(17, 24, 39);
 const BG_TITLE: Color32 = Color32::from_rgb(30, 41, 59);
 const BG_INPUT: Color32 = Color32::from_rgb(15, 23, 42);
+const BG_BAR_TRACK: Color32 = Color32::from_rgb(30, 41, 59);
 const ACCENT_OK: Color32 = Color32::from_rgb(45, 212, 191);
 const TARGET_OK: Color32 = Color32::from_rgb(94, 234, 212);
 const ACCENT_WARN: Color32 = Color32::from_rgb(245, 158, 11);
@@ -91,6 +93,8 @@ impl std::fmt::Debug for Outcome {
 pub struct State {
     pin: Zeroizing<String>,
     pub outcome: Option<Outcome>,
+    /// Live remaining touch timeout in seconds; `None` in headless tests.
+    pub remaining_secs: Option<f32>,
 }
 
 impl Default for State {
@@ -100,6 +104,7 @@ impl Default for State {
             // characters to a new buffer and leaves a copy behind.
             pin: Zeroizing::new(String::with_capacity(PIN_MAX)),
             outcome: None,
+            remaining_secs: None,
         }
     }
 }
@@ -155,22 +160,30 @@ impl State {
     }
 }
 
+struct GitContext {
+    repo: String,
+    is_push: bool,
+}
+
 /// Compact view distilled from `prompt::render` / `prompt::render_pin` text.
 struct Summary {
     heading: String,
+    timeout_secs: Option<u64>,
     target: Option<String>,
+    git: Option<GitContext>,
     warnings: Vec<String>,
     meta: Option<String>,
     fallback: Vec<String>,
 }
 
 impl Summary {
-    fn parse(view: &View) -> Self {
+    fn parse(view: &View, remaining_secs: Option<f32>) -> Self {
         let mut lines = view.body.lines();
         let raw_heading = lines.next().unwrap_or_default().trim();
-        let mut timeout_hint: Option<String> = None;
+        let mut timeout: Option<(u64, &'static str)> = None;
         let mut target: Option<String> = None;
-        let mut who: Option<String> = None;
+        let mut raw_who: Option<String> = None;
+        let mut parents: Vec<String> = Vec::new();
         let mut key: Option<String> = None;
         let mut warnings = Vec::new();
         let mut fallback = Vec::new();
@@ -184,8 +197,8 @@ impl Summary {
                 warnings.push(trimmed.to_owned());
                 continue;
             }
-            if let Some(secs) = extract_timeout_secs(trimmed) {
-                timeout_hint = Some(secs);
+            if let Some(parsed) = extract_timeout(trimmed) {
+                timeout = Some(parsed);
                 continue;
             }
             if let Some(val) = strip_label(trimmed, |t| [t.where_to, t.what]) {
@@ -193,7 +206,7 @@ impl Summary {
                 continue;
             }
             if let Some(val) = strip_label(trimmed, |t| [t.who]) {
-                who = Some(compact_who(val));
+                raw_who = Some(val.to_owned());
                 continue;
             }
             if let Some(val) = strip_label(trimmed, |t| [t.key]) {
@@ -209,9 +222,14 @@ impl Summary {
                 }
                 continue;
             }
-            // Drop noisy parent chain lines (`← ...`) and routine `is in known_hosts`
-            // / `trusted CA` confirmations; surface unsigned-host notices as notes.
-            if trimmed.starts_with('←') || is_routine_confirmation(trimmed) {
+            if let Some(rest) = trimmed.strip_prefix('←') {
+                let parent = rest.trim();
+                if !parent.is_empty() && !is_wsl_plumbing(parent) {
+                    parents.push(parent.to_owned());
+                }
+                continue;
+            }
+            if is_routine_confirmation(trimmed) {
                 continue;
             }
             if Lang::ALL
@@ -224,6 +242,15 @@ impl Summary {
             fallback.push(trimmed.to_owned());
         }
 
+        let git = raw_who.as_deref().and_then(extract_git_context);
+        let who = raw_who
+            .as_deref()
+            .map(|who| compact_caller(who, &parents, git.is_some()));
+
+        let timeout_hint = timeout.map(|(total, unit)| match remaining_secs {
+            Some(rem) => format!("{} {unit}", rem.ceil().max(0.0) as u64),
+            None => format!("~{total} {unit}"),
+        });
         let heading = compact_heading(view.kind, view.lang, raw_heading, timeout_hint.as_deref());
         let meta = match (who, key) {
             (Some(w), Some(k)) => Some(format!("{w}  |  {k}")),
@@ -234,7 +261,9 @@ impl Summary {
 
         Self {
             heading,
+            timeout_secs: timeout.map(|(secs, _)| secs),
             target,
+            git,
             warnings,
             meta,
             fallback,
@@ -263,6 +292,10 @@ fn is_routine_confirmation(line: &str) -> bool {
         || line.contains("luotettu CA")
 }
 
+fn is_wsl_plumbing(line: &str) -> bool {
+    line.contains("wslservice.exe") || line.starts_with("--vm-id ")
+}
+
 fn strip_label<const N: usize>(
     line: &str,
     labels: impl Fn(&'static crate::i18n::Texts) -> [&'static str; N],
@@ -281,8 +314,8 @@ fn strip_label<const N: usize>(
     None
 }
 
-/// Extracts short `~15 s` / `~15 с` from the verbose timeout sentence.
-fn extract_timeout_secs(line: &str) -> Option<String> {
+/// Extracts `(seconds, unit)` from the verbose timeout sentence.
+fn extract_timeout(line: &str) -> Option<(u64, &'static str)> {
     let is_timeout = line.starts_with("About ")
         || line.starts_with("На касание около ")
         || line.starts_with("Kosketukseen on aikaa noin ");
@@ -294,15 +327,19 @@ fn extract_timeout_secs(line: &str) -> Option<String> {
         .skip_while(|c| !c.is_ascii_digit())
         .take_while(|c| c.is_ascii_digit())
         .collect();
-    if digits.is_empty() {
-        return None;
-    }
+    let secs = digits.parse::<u64>().ok()?;
     let unit = if line.starts_with("На касание") {
         "с"
     } else {
         "s"
     };
-    Some(format!("~{digits} {unit}"))
+    Some((secs, unit))
+}
+
+fn extract_timeout_from_body(body: &str) -> Option<u64> {
+    body.lines()
+        .skip(1)
+        .find_map(|line| extract_timeout(line.trim()).map(|(secs, _)| secs))
 }
 
 fn compact_heading(kind: Kind, lang: Lang, raw: &str, timeout: Option<&str>) -> String {
@@ -339,15 +376,45 @@ fn compact_heading(kind: Kind, lang: Lang, raw: &str, timeout: Option<&str>) -> 
     }
 }
 
-fn compact_who(raw: &str) -> String {
-    if raw.contains("npiperelay.exe") {
+fn strip_pid_suffix(raw: &str) -> &str {
+    raw.rsplit_once(" (pid ")
+        .filter(|(_, tail)| tail.ends_with(')'))
+        .map_or(raw, |(head, _)| head)
+}
+
+/// Extracts repository path and read/write direction from an `ssh` command
+/// spawned by `git` (e.g. `git-upload-pack 'team/juliett/krr.git'`).
+fn extract_git_context(raw_who: &str) -> Option<GitContext> {
+    let cmd = strip_pid_suffix(raw_who);
+    for (needle, is_push) in [("git-receive-pack ", true), ("git-upload-pack ", false)] {
+        if let Some((_, rest)) = cmd.split_once(needle) {
+            let repo = rest
+                .split_whitespace()
+                .next()?
+                .trim_matches(|c| matches!(c, '\'' | '"' | '/'));
+            if !repo.is_empty() {
+                return Some(GitContext {
+                    repo: repo.to_owned(),
+                    is_push,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn compact_caller(raw_who: &str, parents: &[String], is_git: bool) -> String {
+    if raw_who.contains("npiperelay.exe") {
         return "WSL".to_owned();
     }
-    // Strip trailing ` (pid 12345)` to keep the footer short.
-    let without_pid = raw
-        .rsplit_once(" (pid ")
-        .filter(|(_, tail)| tail.ends_with(')'))
-        .map_or(raw, |(head, _)| head);
+    if is_git && !parents.is_empty() {
+        let mut parts = Vec::new();
+        for parent in parents.iter().take(2) {
+            parts.push(short_process(parent));
+        }
+        return parts.join(" <- ");
+    }
+    let without_pid = strip_pid_suffix(raw_who);
     const MAX_WHO: usize = 56;
     if without_pid.chars().count() > MAX_WHO {
         let truncated: String = without_pid.chars().take(MAX_WHO).collect();
@@ -355,6 +422,38 @@ fn compact_who(raw: &str) -> String {
     } else {
         without_pid.to_owned()
     }
+}
+
+/// Turns a verbose parent command line into a crisp label such as
+/// `git ls-remote` or `t3`.
+fn short_process(raw: &str) -> String {
+    let cmd = strip_pid_suffix(raw);
+    let mut words = cmd.split_whitespace();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let name = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    if name == "git" || name.eq_ignore_ascii_case("git.exe") {
+        // Skip global options that take an argument (`--git-dir`, `-C`, `-c`, etc.)
+        // to find the actual git subcommand (`fetch`, `pull`, `push`, `ls-remote`).
+        let mut skip_next = false;
+        for word in words {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if matches!(word, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                skip_next = true;
+                continue;
+            }
+            if word.starts_with('-') {
+                continue;
+            }
+            return format!("git {word}");
+        }
+        return "git".to_owned();
+    }
+    name.to_owned()
 }
 
 fn compact_key(raw: &str) -> String {
@@ -372,7 +471,7 @@ fn compact_key(raw: &str) -> String {
 pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
     ui.input(|input| state.keys(view.kind, &input.events));
 
-    let summary = Summary::parse(view);
+    let summary = Summary::parse(view, state.remaining_secs);
     let accent = if summary.has_warning() {
         ACCENT_WARN
     } else {
@@ -381,6 +480,16 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
     let window = ui.max_rect();
     let texts = view.lang.texts();
     let title = title_bar(ui, view, state, accent);
+    let bar_height = if view.kind == Kind::Touch
+        && let Some(total) = summary.timeout_secs.filter(|&s| s > 0)
+    {
+        let frac = state
+            .remaining_secs
+            .map_or(1.0, |rem| (rem / total as f32).clamp(0.0, 1.0));
+        countdown_bar(ui, frac, accent)
+    } else {
+        0.0
+    };
     let panel_frame = egui::Frame::NONE.fill(BG_BODY);
     let controls = egui::Panel::bottom("controls")
         .resizable(false)
@@ -446,8 +555,34 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
         );
     Vec2::new(
         CONTENT_WIDTH + 2.0 * MARGIN,
-        title + MARGIN + text.inner.content_size.y + GAP + controls.response.rect.height(),
+        title
+            + bar_height
+            + MARGIN
+            + text.inner.content_size.y
+            + GAP
+            + controls.response.rect.height(),
     )
+}
+
+/// Thin shrinking progress bar beneath the title bar showing remaining touch time.
+fn countdown_bar(ui: &mut egui::Ui, fraction: f32, accent: Color32) -> f32 {
+    const HEIGHT: f32 = 4.0;
+    let bar = egui::Panel::top("countdown")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE.fill(BG_BAR_TRACK))
+        .show(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), HEIGHT),
+                egui::Sense::hover(),
+            );
+            let filled = egui::Rect::from_min_size(
+                rect.min,
+                Vec2::new(rect.width() * fraction, rect.height()),
+            );
+            ui.painter().rect_filled(filled, 0.0, accent);
+        });
+    bar.response.rect.height()
 }
 
 /// The title bar. The window has no frame of the window system: what such
@@ -457,7 +592,7 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
 fn title_bar(ui: &mut egui::Ui, view: &View, state: &mut State, accent: Color32) -> f32 {
     let bar = egui::Panel::top("title")
         .resizable(false)
-        .show_separator_line(true)
+        .show_separator_line(false)
         .frame(
             egui::Frame::NONE
                 .fill(BG_TITLE)
@@ -536,6 +671,21 @@ fn text_block(ui: &mut egui::Ui, view: &View, summary: &Summary) {
             TARGET_OK
         };
         ui.label(RichText::new(target).size(26.0).strong().color(color));
+    }
+    if let Some(git) = &summary.git {
+        ui.add_space(6.0);
+        let action = if git.is_push { "push" } else { "fetch" };
+        let color = if git.is_push {
+            TARGET_WARN
+        } else {
+            TEXT_PRIMARY
+        };
+        ui.label(
+            RichText::new(format!("{} ({action})", git.repo))
+                .size(18.0)
+                .strong()
+                .color(color),
+        );
     }
     if !summary.warnings.is_empty() {
         ui.add_space(8.0);
@@ -655,6 +805,8 @@ struct App {
     state: State,
     /// Whoever started the dialog; without it the dialog has no purpose.
     parent: Option<ProcessId>,
+    started: Instant,
+    timeout_secs: Option<u64>,
     resize_requests: u32,
     result: Arc<Mutex<Option<Outcome>>>,
 }
@@ -662,6 +814,12 @@ struct App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.view.kind == Kind::Touch
+            && let Some(total) = self.timeout_secs
+        {
+            let elapsed = self.started.elapsed().as_secs_f32();
+            self.state.remaining_secs = Some((total as f32 - elapsed).max(0.0));
+        }
         let wanted = fit(draw(ui, &self.view, &mut self.state));
         // The window was created with the measured size. Should the real
         // layout differ, or the window system have chosen otherwise, ask
@@ -686,8 +844,12 @@ impl eframe::App for App {
             *locked(&self.result) = Some(outcome);
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        // Nothing else moves by itself; this is for noticing a lost parent.
-        ctx.request_repaint_after(Duration::from_secs(1));
+        let next_tick = if self.view.kind == Kind::Touch && self.timeout_secs.is_some() {
+            COUNTDOWN_TICK
+        } else {
+            Duration::from_secs(1)
+        };
+        ctx.request_repaint_after(next_tick);
     }
 }
 
@@ -695,6 +857,7 @@ impl eframe::App for App {
 pub fn run(title: &str, view: View) -> Result<Outcome, String> {
     let result = Arc::new(Mutex::new(None));
     let fonts = fonts();
+    let timeout_secs = extract_timeout_from_body(&view.body);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
@@ -710,6 +873,8 @@ pub fn run(title: &str, view: View) -> Result<Outcome, String> {
         view,
         state: State::default(),
         parent: platform::parent_process(),
+        started: Instant::now(),
+        timeout_secs,
         resize_requests: 0,
         result: result.clone(),
     };

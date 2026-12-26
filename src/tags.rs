@@ -14,15 +14,18 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::peer::ProcessId;
+use crate::peer::{Process, ProcessId};
 
 /// Name of the agent protocol extension that issues a mark.
 pub const EXTENSION: &str = "tag@yubihelper";
 /// The agent extension that tells the process id of the agent: `uint32 pid`.
 pub const PID_EXTENSION: &str = "pid@yubihelper";
+/// Extension used by `yubihelper bridge` (e.g. from WSL) to pass the real
+/// calling process chain on a relayed connection.
+pub const CLIENT_INFO_EXTENSION: &str = "client-info@yubihelper";
 
 /// Agent protocol message numbers.
-const AGENTC_EXTENSION: u8 = 27;
+pub(crate) const AGENTC_EXTENSION: u8 = 27;
 const AGENT_EXTENSION_RESPONSE: u8 = 29;
 
 /// Emoji that are one character each, look unlike each other also in one
@@ -153,6 +156,77 @@ pub fn encode_reply(mark: &str, fresh: bool) -> Vec<u8> {
     out.extend_from_slice(mark.as_bytes());
     out.push(u8::from(fresh));
     out
+}
+
+const MAX_RELAYED_PROCESSES: usize = 4;
+const MAX_RELAYED_ARGS: usize = 32;
+const MAX_RELAYED_TEXT: usize = 512;
+
+fn push_string(out: &mut Vec<u8>, text: &str) {
+    let truncated = if text.len() > MAX_RELAYED_TEXT {
+        let mut end = MAX_RELAYED_TEXT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    out.extend_from_slice(&(truncated.len() as u32).to_be_bytes());
+    out.extend_from_slice(truncated.as_bytes());
+}
+
+fn take_u32(input: &mut &[u8]) -> Option<u32> {
+    let (bytes, rest) = input.split_first_chunk::<4>()?;
+    *input = rest;
+    Some(u32::from_be_bytes(*bytes))
+}
+
+/// Encodes a process chain for the `client-info@yubihelper` extension.
+pub fn encode_client_info(chain: &[Process]) -> Vec<u8> {
+    let capped = &chain[..chain.len().min(MAX_RELAYED_PROCESSES)];
+    let mut out = (capped.len() as u32).to_be_bytes().to_vec();
+    for process in capped {
+        out.extend_from_slice(&process.pid.to_be_bytes());
+        push_string(&mut out, &process.name);
+        let args = &process.cmdline[..process.cmdline.len().min(MAX_RELAYED_ARGS)];
+        out.extend_from_slice(&(args.len() as u32).to_be_bytes());
+        for arg in args {
+            push_string(&mut out, arg);
+        }
+    }
+    out
+}
+
+/// Decodes a `client-info@yubihelper` payload; `None` if malformed or oversized.
+pub fn decode_client_info(mut input: &[u8]) -> Option<Vec<Process>> {
+    let count = take_u32(&mut input)? as usize;
+    if count == 0 || count > MAX_RELAYED_PROCESSES {
+        return None;
+    }
+    let mut chain = Vec::with_capacity(count);
+    for _ in 0..count {
+        let pid = take_u32(&mut input)?;
+        let name_bytes = take_string(&mut input)?;
+        if name_bytes.len() > MAX_RELAYED_TEXT {
+            return None;
+        }
+        let name = std::str::from_utf8(name_bytes).ok()?.to_owned();
+        let argc = take_u32(&mut input)? as usize;
+        if argc > MAX_RELAYED_ARGS {
+            return None;
+        }
+        let mut cmdline = Vec::with_capacity(argc);
+        for _ in 0..argc {
+            let arg_bytes = take_string(&mut input)?;
+            if arg_bytes.len() > MAX_RELAYED_TEXT {
+                return None;
+            }
+            cmdline.push(std::str::from_utf8(arg_bytes).ok()?.to_owned());
+        }
+        chain.push(Process { pid, name, cmdline });
+    }
+    input.is_empty().then_some(chain)
 }
 
 fn take_string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
@@ -356,5 +430,29 @@ mod tests {
         let broken = |_: &mut [u8]| Err(io::Error::other("no entropy"));
         assert!(marks.issue(process(10), broken, |_| true).is_err());
         assert_eq!(marks.of(Some(process(10))), Mark::Missing);
+    }
+
+    #[test]
+    fn client_info_round_trips_and_rejects_malformed_payloads() {
+        let chain = vec![
+            Process {
+                pid: 23482,
+                name: "ssh".into(),
+                cmdline: vec![
+                    "/usr/bin/ssh".into(),
+                    "git@fox.flant.com".into(),
+                    "git-upload-pack 'team/juliett/krr.git'".into(),
+                ],
+            },
+            Process {
+                pid: 23481,
+                name: "git".into(),
+                cmdline: vec!["git".into(), "ls-remote".into()],
+            },
+        ];
+        let encoded = encode_client_info(&chain);
+        assert_eq!(decode_client_info(&encoded), Some(chain));
+        assert_eq!(decode_client_info(&[]), None);
+        assert_eq!(decode_client_info(&[0, 0, 0, 0]), None);
     }
 }
