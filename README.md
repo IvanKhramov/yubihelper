@@ -26,10 +26,12 @@ malware, a touch cannot.
   askpass, no pinentry, no PKCS#11 module. English, Russian and Finnish.
 - **Starts like `ssh-agent`.** `eval $(yubihelper agent)`, the options you
   know (`-a`, `-D`, `-k`, `-t`), and starting it twice is harmless.
-- **Careful with the PIN.** It goes only to the key it was typed for, is
-  wiped from memory after eight hours (and immediately on Windows screen lock,
-  disconnect, or suspend), and the agent refuses to sign when it could not show
-  you the dialog.
+- **Careful with the PIN.** It is stored in page-locked RAM (`mlock` /
+  `VirtualLock`) per YubiKey serial number, wiped after eight hours, and cleared
+  immediately on screen lock, sleep, or unplugging the YubiKey (Windows, macOS,
+  and Linux).
+- **Primary and backup YubiKeys.** Plug in one or multiple YubiKeys; each key
+  keeps its own isolated PIN cache so one device's PIN is never tried on another.
 - **Tames noisy IDE / background Git polls.** Silence repetitive background
   `git fetch` / `ls-remote` calls with `[[policy.deny]]` rules or click
   "Mute 15m" in the touch dialog, without ever weakening physical touch
@@ -101,15 +103,18 @@ yubihelper doctor
 yubihelper keys
 ```
 
-**2. Start the agent.** Put this line into `~/.bashrc` or `~/.zshrc`; it
-starts the agent once and finds the running one afterwards:
+**2. Install autostart (or start manually).**
 
 ```sh
-eval $(yubihelper agent)
+yubihelper install --dry-run   # preview systemd / LaunchAgent / Task Scheduler setup
+yubihelper install             # install & start autostart service
+yubihelper status              # inspect active keys, PIN TTL, snoozes and policy
 ```
 
-On Linux it can run as a service of the graphical session instead, see
-[USAGE.md](USAGE.md#running-the-agent).
+Or put `eval $(yubihelper agent)` into `~/.bashrc` or `~/.zshrc`; starting it
+twice is harmless. On Windows the agent also shows a system tray icon with
+quick **Forget PIN & Snoozes**, **Reload configuration**, and **Quit** actions
+(pass `--no-tray` to disable).
 
 **3. Point `ssh` at it** in `~/.ssh/config`, whatever other agent the desktop
 runs:

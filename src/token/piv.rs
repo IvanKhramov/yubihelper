@@ -5,6 +5,7 @@
 //! never there for other programs to use.
 
 use crate::i18n::{Lang, fill};
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use ssh_key::public::KeyData;
@@ -52,6 +53,7 @@ pub fn slot_name(slot: SlotId) -> String {
 /// A key found in a slot.
 #[derive(Clone, Debug)]
 pub struct SlotKey {
+    pub serial: u32,
     pub slot: SlotId,
     pub algorithm: AlgorithmId,
     pub key: KeyData,
@@ -61,25 +63,38 @@ pub struct SlotKey {
     pub touch: TouchPolicy,
 }
 
+#[derive(Default)]
 struct Inventory {
-    serial: Serial,
-    keys: Vec<SlotKey>,
+    devices: HashMap<u32, Vec<SlotKey>>,
 }
 
 pub struct PivToken {
-    serial: Option<Serial>,
+    /// Allowed YubiKey serial numbers, or `None` to allow every connected YubiKey.
+    serials: Option<Vec<Serial>>,
     slots: Vec<SlotId>,
     pins: PinCache,
     /// The language of what the user is told about the PIN.
     lang: Lang,
     /// Held for the whole duration of any device access.
     device: Mutex<()>,
-    inventory: Mutex<Option<Inventory>>,
+    inventory: Mutex<Inventory>,
 }
 
 impl PivToken {
     pub fn new(
         serial: Option<u32>,
+        slots: Option<&[String]>,
+        pins: PinCache,
+    ) -> Result<Self, TokenError> {
+        let serials = serial.map(|s| vec![s]);
+        Self::new_multi(serials.as_deref(), slots, pins)
+    }
+
+    /// Creates a token that accepts any YubiKey in `serials` (or every
+    /// connected YubiKey when `serials` is `None`). Each device keeps its own
+    /// isolated PIN cache entry.
+    pub fn new_multi(
+        serials: Option<&[u32]>,
         slots: Option<&[String]>,
         pins: PinCache,
     ) -> Result<Self, TokenError> {
@@ -91,12 +106,12 @@ impl PivToken {
             None => usable_slots(),
         };
         Ok(Self {
-            serial: serial.map(Serial),
+            serials: serials.map(|list| list.iter().copied().map(Serial).collect()),
             slots,
             pins,
             lang: Lang::default(),
             device: Mutex::new(()),
-            inventory: Mutex::new(None),
+            inventory: Mutex::default(),
         })
     }
 
@@ -106,37 +121,42 @@ impl PivToken {
         self
     }
 
-    fn open(&self) -> Result<YubiKey, TokenError> {
-        open(self.serial)
+    fn open_all(&self) -> Result<Vec<YubiKey>, TokenError> {
+        open_all(self.serials.as_deref())
     }
 
-    fn inventory(&self) -> MutexGuard<'_, Option<Inventory>> {
+    fn inventory(&self) -> MutexGuard<'_, Inventory> {
         locked(&self.inventory)
     }
 
-    /// Returns the keys of the connected device, reading the slots only when
-    /// the device changed since the last call.
-    fn refresh(&self, yubikey: &mut YubiKey) -> Vec<SlotKey> {
+    /// Returns the keys of all connected allowed devices, reading slots only
+    /// for devices not yet cached.
+    fn refresh_all(&self, yubikeys: &mut [YubiKey]) -> Vec<SlotKey> {
         let mut inventory = self.inventory();
-        match &*inventory {
-            Some(known) if known.serial == yubikey.serial() => known.keys.clone(),
-            _ => {
-                let keys = read_slots(yubikey, &self.slots);
-                *inventory = Some(Inventory {
-                    serial: yubikey.serial(),
-                    keys: keys.clone(),
-                });
-                keys
-            }
+        let present: Vec<u32> = yubikeys.iter().map(|y| y.serial().0).collect();
+        inventory
+            .devices
+            .retain(|serial, _| present.contains(serial));
+        let mut all = Vec::new();
+        for yubikey in yubikeys {
+            let serial = yubikey.serial().0;
+            let keys = inventory
+                .devices
+                .entry(serial)
+                .or_insert_with(|| read_slots(yubikey, &self.slots));
+            all.extend(keys.iter().cloned());
         }
+        all
     }
 
-    /// Slot keys of the connected device, for diagnostics.
+    /// Slot keys of all connected allowed devices, for diagnostics.
     pub fn slot_keys(&self) -> Result<Vec<SlotKey>, TokenError> {
         let _device = locked(&self.device);
-        let mut yubikey = self.open()?;
-        let keys = self.refresh(&mut yubikey);
-        release(yubikey, false);
+        let mut yubikeys = self.open_all()?;
+        let keys = self.refresh_all(&mut yubikeys);
+        for yubikey in yubikeys {
+            release(yubikey, false);
+        }
         Ok(keys)
     }
 }
@@ -149,13 +169,18 @@ impl Token for PivToken {
             // behind a touch. If nothing is in memory yet, the device is
             // being read for the first time, which is quick: wait for it.
             Err(TryLockError::WouldBlock) => {
-                let known = self.inventory().as_ref().map(|known| known.keys.clone());
-                match known {
-                    Some(keys) => keys,
-                    None => {
-                        let _device = locked(&self.device);
-                        self.read_keys()
-                    }
+                let known: Vec<SlotKey> = self
+                    .inventory()
+                    .devices
+                    .values()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                if !known.is_empty() {
+                    known
+                } else {
+                    let _device = locked(&self.device);
+                    self.read_keys()
                 }
             }
             Ok(_device) => self.read_keys(),
@@ -186,14 +211,18 @@ impl Token for PivToken {
         if matches!(result, Err(TokenError::Device(_) | TokenError::UnknownKey)) {
             // The slots may have changed under us (a key regenerated with
             // another tool): read them again next time.
-            *self.inventory() = None;
+            self.inventory().devices.clear();
         }
         result
     }
 
     fn forget(&self) {
         self.pins.clear();
-        *self.inventory() = None;
+        self.inventory().devices.clear();
+    }
+
+    fn pin_status(&self) -> Vec<(u32, Option<std::time::Duration>)> {
+        self.pins.status()
     }
 }
 
@@ -205,18 +234,29 @@ impl PivToken {
         flags: u32,
         attendant: &mut dyn Attendant,
     ) -> Result<Signature, TokenError> {
-        // The slots are read through the device library; the PIN and the
-        // signature go through `card`, which keeps them in one transaction.
-        let mut yubikey = self.open()?;
-        let keys = self.refresh(&mut yubikey);
-        let reader = yubikey.name().to_owned();
-        let device = yubikey.serial().0;
-        release(yubikey, false);
+        // Identify which connected YubiKey owns `key` before touching any PIN.
+        let mut yubikeys = self.open_all()?;
+        let keys = self.refresh_all(&mut yubikeys);
+        let readers: HashMap<u32, String> = yubikeys
+            .iter()
+            .map(|y| (y.serial().0, y.name().to_owned()))
+            .collect();
+        for yubikey in yubikeys {
+            release(yubikey, false);
+        }
 
-        let slot_key = keys
-            .into_iter()
-            .find(|k| &k.key == key)
-            .ok_or(TokenError::UnknownKey)?;
+        let matches: Vec<SlotKey> = keys.into_iter().filter(|k| &k.key == key).collect();
+        if matches.len() > 1 {
+            return Err(TokenError::Device(
+                "multiple connected YubiKeys hold the same public key; set `serial` in config"
+                    .into(),
+            ));
+        }
+        let slot_key = matches.into_iter().next().ok_or(TokenError::UnknownKey)?;
+        let device = slot_key.serial;
+        let reader = readers.get(&device).cloned().ok_or_else(|| {
+            TokenError::Device(format!("YubiKey #{device} is no longer connected"))
+        })?;
         let input = encoding::sign_input(key, data, flags)?;
         let needs_pin = slot_key.pin_policy != Some(PinPolicy::Never);
         let texts = self.lang.texts();
@@ -263,15 +303,15 @@ impl PivToken {
                 Err(CardError::WrongPin { tries }) => {
                     // A rejected PIN is never sent again by itself: every
                     // further attempt is typed by the user.
-                    self.pins.clear();
+                    self.pins.clear_device(device);
                     log::warn!(
-                        "wrong PIN ({}), {tries} tries left",
+                        "wrong PIN for YubiKey #{device} ({}), {tries} tries left",
                         if cached { "remembered" } else { "entered" }
                     );
                     error = Some(fill(texts.pin_wrong, &[("tries", &tries.to_string())]));
                 }
                 Err(CardError::PinBlocked) => {
-                    self.pins.clear();
+                    self.pins.clear_device(device);
                     return Err(TokenError::Device("the PIN is blocked".into()));
                 }
                 Err(CardError::NotTouched) => return Err(TokenError::NotTouched),
@@ -283,15 +323,17 @@ impl PivToken {
     }
 
     fn read_keys(&self) -> Vec<SlotKey> {
-        match self.open() {
-            Ok(mut yubikey) => {
-                let keys = self.refresh(&mut yubikey);
-                release(yubikey, false);
+        match self.open_all() {
+            Ok(mut yubikeys) => {
+                let keys = self.refresh_all(&mut yubikeys);
+                for yubikey in yubikeys {
+                    release(yubikey, false);
+                }
                 keys
             }
             Err(e) => {
                 log::debug!("no keys offered: {e}");
-                *self.inventory() = None;
+                self.inventory().devices.clear();
                 Vec::new()
             }
         }
@@ -300,6 +342,45 @@ impl PivToken {
 
 /// What tells a YubiKey from other PC/SC readers by name.
 const READER_NAME_MARK: &str = "yubikey";
+
+/// Opens every connected YubiKey allowed by `serials` (or every connected
+/// YubiKey when `serials` is `None`).
+pub fn open_all(serials: Option<&[Serial]>) -> Result<Vec<YubiKey>, TokenError> {
+    let mut context =
+        Context::open().map_err(|e| device_error("connecting to the PC/SC service", e))?;
+    let readers = context
+        .iter()
+        .map_err(|e| device_error("listing PC/SC readers", e))?;
+    let mut found = Vec::new();
+    let mut failure = None;
+    for reader in readers {
+        if !reader.name().to_lowercase().contains(READER_NAME_MARK) {
+            continue;
+        }
+        match reader.open() {
+            Ok(yubikey) if serials.is_none_or(|allowed| allowed.contains(&yubikey.serial())) => {
+                found.push(yubikey);
+            }
+            Ok(other) => release(other, false),
+            Err(e) => failure = Some(e),
+        }
+    }
+    if !found.is_empty() {
+        found.sort_by_key(|y| y.serial().0);
+        return Ok(found);
+    }
+    if let Some(e) = failure {
+        return Err(device_error("opening the YubiKey", e));
+    }
+    Err(TokenError::Device(match serials {
+        Some([serial]) => format!("YubiKey #{serial} is not connected"),
+        Some(list) => {
+            let ids: Vec<String> = list.iter().map(|s| format!("#{s}")).collect();
+            format!("none of YubiKeys {} are connected", ids.join(", "))
+        }
+        None => "no YubiKey is connected".into(),
+    }))
+}
 
 /// Opens the YubiKey with the given serial number, or the only one connected.
 ///
@@ -407,6 +488,7 @@ pub fn read_slots(yubikey: &mut YubiKey, slots: &[SlotId]) -> Vec<SlotKey> {
             );
         }
         keys.push(SlotKey {
+            serial: serial.0,
             slot,
             algorithm,
             key,

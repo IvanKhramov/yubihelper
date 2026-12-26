@@ -233,15 +233,297 @@ pub fn parent_is_alive(parent: Option<ProcessId>) -> bool {
 }
 
 /// Whether automatic PIN wipe on OS screen lock/suspend is active on this OS.
-pub const SESSION_LOCK_SUPPORTED: bool = cfg!(windows);
+pub const SESSION_LOCK_SUPPORTED: bool = true;
 
-/// Starts a background watcher that invokes `on_lock` when the OS session is
-/// locked, disconnected, or suspended.
+/// Human-readable description of session lock / device removal protection on this OS.
+pub fn session_lock_description() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Windows WTS lock/disconnect, suspend, and USB removal"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS screen-lock/screensaver notifications, sleep, and USB removal"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "Linux logind Lock/PrepareForSleep (when dbus-monitor/gdbus is present) and USB removal"
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        "PC/SC USB removal"
+    }
+}
+
+/// Starts background watchers that invoke `on_lock` when the OS session is
+/// locked, disconnected, or suspended, or when a YubiKey is unplugged.
 pub fn watch_session_lock(on_lock: std::sync::Arc<dyn Fn() + Send + Sync>) {
     #[cfg(windows)]
-    windows_session_watch::start(on_lock);
-    #[cfg(not(windows))]
-    let _ = on_lock;
+    windows_session_watch::start(on_lock.clone());
+    #[cfg(target_os = "macos")]
+    macos_session_watch::start(on_lock.clone());
+    #[cfg(target_os = "linux")]
+    linux_session_watch::start(on_lock.clone());
+    pcsc_removal_watch::start(on_lock);
+}
+
+/// Watches PC/SC YubiKey readers and fires `on_lock` whenever a previously
+/// present YubiKey is unplugged or removed from its reader.
+mod pcsc_removal_watch {
+    use std::collections::HashSet;
+    use std::ffi::{CStr, CString};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    pub fn start(on_lock: Arc<dyn Fn() + Send + Sync>) {
+        let _ = std::thread::Builder::new()
+            .name("yubikey-removal-watch".into())
+            .spawn(move || run(on_lock));
+    }
+
+    fn run(on_lock: Arc<dyn Fn() + Send + Sync>) {
+        let mut prev_readers: HashSet<String> = HashSet::new();
+        loop {
+            let Ok(ctx) = pcsc::Context::establish(pcsc::Scope::User) else {
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            };
+            let pnp = CString::new(r"\\?PnP?\Notification").expect("static cstr");
+            loop {
+                let mut buf = [0u8; 2048];
+                let current_c: Vec<CString> = match ctx.list_readers(&mut buf) {
+                    Ok(iter) => iter
+                        .filter(|name| name.to_string_lossy().to_lowercase().contains("yubikey"))
+                        .map(CStr::to_owned)
+                        .collect(),
+                    Err(pcsc::Error::NoReadersAvailable) => Vec::new(),
+                    Err(_) => break,
+                };
+                let current_names: HashSet<String> = current_c
+                    .iter()
+                    .map(|c| c.to_string_lossy().into_owned())
+                    .collect();
+                if prev_readers.iter().any(|old| !current_names.contains(old)) {
+                    log::info!("YubiKey unplugged: triggering session lock wipe");
+                    on_lock();
+                }
+                prev_readers = current_names;
+
+                let mut states = Vec::with_capacity(current_c.len() + 1);
+                states.push(pcsc::ReaderState::new(pnp.clone(), pcsc::State::UNAWARE));
+                for reader in &current_c {
+                    states.push(pcsc::ReaderState::new(reader.clone(), pcsc::State::UNAWARE));
+                }
+                // Populate initial states without blocking.
+                if ctx.get_status_change(Duration::ZERO, &mut states).is_err() {
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                for s in &mut states {
+                    s.sync_current_state();
+                }
+                // Block until any YubiKey is added/removed or its card disappears.
+                match ctx.get_status_change(Duration::from_secs(30), &mut states) {
+                    Ok(()) => {
+                        let card_removed = states.iter().skip(1).any(|s| {
+                            let ev = s.event_state();
+                            ev.contains(pcsc::State::CHANGED)
+                                && (ev.contains(pcsc::State::EMPTY)
+                                    || ev.contains(pcsc::State::UNAVAILABLE)
+                                    || ev.contains(pcsc::State::UNKNOWN))
+                        });
+                        if card_removed {
+                            log::info!("YubiKey card removed: triggering session lock wipe");
+                            on_lock();
+                        }
+                    }
+                    Err(pcsc::Error::Timeout) => {}
+                    Err(_) => break,
+                }
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_session_watch {
+    use std::ffi::c_void;
+    use std::sync::{Arc, OnceLock};
+
+    static CALLBACK: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+    type CFNotificationCenterRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFNotificationCallback = extern "C" fn(
+        center: CFNotificationCenterRef,
+        observer: *mut c_void,
+        name: CFStringRef,
+        object: *const c_void,
+        user_info: CFDictionaryRef,
+    );
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NOTIFICATION_SUSPENSION_BEHAVIOR_DELIVER_IMMEDIATELY: isize = 4;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFNotificationCenterGetDistributedCenter() -> CFNotificationCenterRef;
+        fn CFNotificationCenterAddObserver(
+            center: CFNotificationCenterRef,
+            observer: *const c_void,
+            callback: CFNotificationCallback,
+            name: CFStringRef,
+            object: *const c_void,
+            suspension_behavior: isize,
+        );
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFRelease(cf: *const c_void);
+        fn CFRunLoopRun();
+    }
+
+    extern "C" fn on_notification(
+        _center: CFNotificationCenterRef,
+        _observer: *mut c_void,
+        _name: CFStringRef,
+        _object: *const c_void,
+        _user_info: CFDictionaryRef,
+    ) {
+        if let Some(cb) = CALLBACK.get() {
+            cb();
+        }
+    }
+
+    pub fn start(on_lock: Arc<dyn Fn() + Send + Sync>) {
+        if CALLBACK.set(on_lock).is_err() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("macos-session-watch".into())
+            .spawn(|| {
+                // SAFETY: CoreFoundation distributed notification center API.
+                unsafe {
+                    let center = CFNotificationCenterGetDistributedCenter();
+                    if center.is_null() {
+                        return;
+                    }
+                    let names = [
+                        "com.apple.screenIsLocked",
+                        "com.apple.screensaver.didstart",
+                        "com.apple.sessionDidResignActive",
+                    ];
+                    for name in names {
+                        let cf = CFStringCreateWithBytes(
+                            std::ptr::null(),
+                            name.as_ptr(),
+                            name.len() as isize,
+                            K_CF_STRING_ENCODING_UTF8,
+                            0,
+                        );
+                        if !cf.is_null() {
+                            CFNotificationCenterAddObserver(
+                                center,
+                                std::ptr::null(),
+                                on_notification,
+                                cf,
+                                std::ptr::null(),
+                                K_CF_NOTIFICATION_SUSPENSION_BEHAVIOR_DELIVER_IMMEDIATELY,
+                            );
+                            CFRelease(cf);
+                        }
+                    }
+                    CFRunLoopRun();
+                }
+            });
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_session_watch {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+
+    pub fn start(on_lock: Arc<dyn Fn() + Send + Sync>) {
+        let _ = std::thread::Builder::new()
+            .name("linux-session-watch".into())
+            .spawn(move || {
+                // Subscribe to logind Lock / LockedHint / PrepareForSleep via
+                // `gdbus` or `dbus-monitor` (no libdbus link dependency so the
+                // portable glibc 2.17 binary keeps working everywhere).
+                let child = Command::new("gdbus")
+                    .args([
+                        "monitor",
+                        "--system",
+                        "--dest",
+                        "org.freedesktop.login1",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .or_else(|_| {
+                        Command::new("dbus-monitor")
+                            .args([
+                                "--system",
+                                "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+                                "type='signal',interface='org.freedesktop.login1.Session',member='Lock'",
+                                "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.login1.Session'",
+                            ])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null())
+                            .spawn()
+                    });
+                let Ok(mut child) = child else {
+                    log::debug!("linux session watcher: neither gdbus nor dbus-monitor available");
+                    return;
+                };
+                let Some(stdout) = child.stdout.take() else {
+                    return;
+                };
+                let reader = BufReader::new(stdout);
+                let mut saw_prepare_sleep = false;
+                let mut saw_locked_hint = false;
+                for line in reader.lines().map_while(Result::ok) {
+                    if line.contains("PrepareForSleep (true,)")
+                        || line.contains("LockedHint': <true>")
+                        || line.contains(".Session.Lock ()")
+                        || line.contains("member=Lock")
+                    {
+                        on_lock();
+                        saw_prepare_sleep = false;
+                        saw_locked_hint = false;
+                        continue;
+                    }
+                    if line.contains("member=PrepareForSleep") {
+                        saw_prepare_sleep = true;
+                        continue;
+                    }
+                    if line.contains("string \"LockedHint\"") {
+                        saw_locked_hint = true;
+                        continue;
+                    }
+                    if (saw_prepare_sleep || saw_locked_hint) && line.contains("boolean true") {
+                        on_lock();
+                        saw_prepare_sleep = false;
+                        saw_locked_hint = false;
+                    } else if line.contains("boolean false") {
+                        saw_prepare_sleep = false;
+                        saw_locked_hint = false;
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+    }
 }
 
 #[cfg(windows)]

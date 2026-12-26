@@ -1,5 +1,6 @@
 //! Asking for the PIV PIN and remembering it.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
 use std::ops::Deref;
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use pinentry::PassphraseInput;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::daemon;
 use crate::i18n::Lang;
@@ -201,10 +202,75 @@ fn ask_program(
 /// this is how late the wipe can be after a laptop wakes up.
 const EXPIRY_CHECK: Duration = Duration::from_secs(30);
 
+/// Fixed-size heap buffer locked into physical RAM (`mlock` on Unix,
+/// `VirtualLock` on Windows) so a cached PIN is kept out of swap/pagefile.
+/// Zeroized before unlocking on drop.
+struct LockedBuffer {
+    bytes: Box<[u8; 64]>,
+    len: usize,
+    locked: bool,
+}
+
+impl LockedBuffer {
+    fn from_bytes(src: &[u8]) -> Self {
+        let mut bytes = Box::new([0u8; 64]);
+        let len = src.len().min(bytes.len());
+        bytes[..len].copy_from_slice(&src[..len]);
+        let locked = lock_memory(bytes.as_mut_ptr(), bytes.len());
+        Self { bytes, len, locked }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+impl Drop for LockedBuffer {
+    fn drop(&mut self) {
+        self.bytes.zeroize();
+        if self.locked {
+            unlock_memory(self.bytes.as_mut_ptr(), self.bytes.len());
+        }
+    }
+}
+
+fn lock_memory(ptr: *mut u8, len: usize) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: `ptr` points to `len` valid bytes owned by `Box<[u8; 64]>`.
+        unsafe { libc::mlock(ptr.cast(), len) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualLock;
+        // SAFETY: `ptr` points to `len` valid bytes owned by `Box<[u8; 64]>`.
+        unsafe { VirtualLock(ptr.cast(), len) != 0 }
+    }
+}
+
+fn unlock_memory(ptr: *mut u8, len: usize) {
+    #[cfg(unix)]
+    {
+        // SAFETY: unlocks the exact memory range previously locked by `mlock`.
+        unsafe {
+            libc::munlock(ptr.cast(), len);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        // SAFETY: unlocks the exact memory range previously locked by `VirtualLock`.
+        unsafe {
+            VirtualUnlock(ptr.cast(), len);
+        }
+    }
+}
+
 /// Keeps the PIN in memory so that the user types it once, not per signature.
 ///
-/// The PIN is remembered for one device, identified by its serial number: a
-/// PIN sent to another device would cost that device one of its few retries.
+/// PINs are remembered per device serial number inside page-locked memory
+/// (`mlock` / `VirtualLock`): a PIN of one YubiKey is never sent to another
+/// device.
 ///
 /// A PIN with a time to live is wiped when that time is over, not when it
 /// is next asked for. The time is counted on a clock that runs while the
@@ -217,7 +283,7 @@ pub struct PinCache {
 
 #[derive(Default)]
 struct Held {
-    entry: Option<Entry>,
+    entries: HashMap<u32, Entry>,
     /// Counts the times the cache was told to forget, see [`Epoch`].
     cleared: u64,
     /// Counts the PINs stored, to tell one entry from the next.
@@ -227,8 +293,7 @@ struct Held {
 struct Entry {
     /// Which of the stored PINs this is.
     serial: u64,
-    device: u32,
-    pin: Pin,
+    pin: LockedBuffer,
     /// When it was stored, on [`platform::time_through_sleep`].
     stored: Duration,
 }
@@ -236,6 +301,13 @@ struct Entry {
 impl Entry {
     fn expired(&self, ttl: Duration) -> bool {
         platform::time_through_sleep().saturating_sub(self.stored) >= ttl
+    }
+
+    fn remaining(&self, ttl: Option<Duration>) -> Option<Duration> {
+        ttl.map(|ttl| {
+            let age = platform::time_through_sleep().saturating_sub(self.stored);
+            ttl.saturating_sub(age)
+        })
     }
 }
 
@@ -260,14 +332,33 @@ impl PinCache {
     /// The remembered PIN of `device`, if there is one and it has not expired.
     pub fn get(&self, device: u32) -> Option<Pin> {
         let mut held = self.held();
-        let usable = held
-            .entry
-            .as_ref()
-            .is_some_and(|e| e.device == device && self.ttl.is_none_or(|ttl| !e.expired(ttl)));
-        if !usable {
-            held.entry = None;
+        let expired = held
+            .entries
+            .get(&device)
+            .is_some_and(|e| self.ttl.is_some_and(|ttl| e.expired(ttl)));
+        if expired {
+            held.entries.remove(&device);
+            return None;
         }
-        held.entry.as_ref().map(|e| e.pin.clone())
+        held.entries
+            .get(&device)
+            .map(|e| Pin::new(e.pin.as_str().to_owned()))
+    }
+
+    /// Remaining TTL for every device with a currently cached PIN, without
+    /// exposing the PIN bytes. `None` duration means cached until cleared.
+    pub fn status(&self) -> Vec<(u32, Option<Duration>)> {
+        let mut held = self.held();
+        if let Some(ttl) = self.ttl {
+            held.entries.retain(|_, e| !e.expired(ttl));
+        }
+        let mut out: Vec<_> = held
+            .entries
+            .iter()
+            .map(|(&device, e)| (device, e.remaining(self.ttl)))
+            .collect();
+        out.sort_by_key(|(device, _)| *device);
+        out
     }
 
     /// The present stretch; taken before the PIN is asked for and given to
@@ -292,26 +383,28 @@ impl PinCache {
         }
         held.stored += 1;
         let serial = held.stored;
-        held.entry = Some(Entry {
-            serial,
+        held.entries.insert(
             device,
-            pin: pin.clone(),
-            stored: platform::time_through_sleep(),
-        });
+            Entry {
+                serial,
+                pin: LockedBuffer::from_bytes(pin.as_bytes()),
+                stored: platform::time_through_sleep(),
+            },
+        );
         drop(held);
         if let Some(ttl) = self.ttl {
-            self.wipe_when_expired(serial, ttl);
+            self.wipe_when_expired(device, serial, ttl);
         }
     }
 
     /// Starts the thread that wipes the entry `serial` once it is older
     /// than `ttl`. The thread ends as soon as that entry is gone.
-    fn wipe_when_expired(&self, serial: u64, ttl: Duration) {
+    fn wipe_when_expired(&self, device: u32, serial: u64, ttl: Duration) {
         let held = self.held.clone();
         let watch = move || {
             loop {
                 let mut held = locked(&held);
-                let left = match &held.entry {
+                let left = match held.entries.get(&device) {
                     Some(entry) if entry.serial == serial => {
                         let age = platform::time_through_sleep().saturating_sub(entry.stored);
                         ttl.saturating_sub(age)
@@ -319,7 +412,7 @@ impl PinCache {
                     _ => return,
                 };
                 if left.is_zero() {
-                    held.entry = None;
+                    held.entries.remove(&device);
                     return;
                 }
                 drop(held);
@@ -335,11 +428,18 @@ impl PinCache {
         }
     }
 
-    /// Forgets the PIN, and with it any PIN that is being typed or waits
-    /// for a touch right now.
+    /// Forgets the PIN of `device`, if cached.
+    pub fn clear_device(&self, device: u32) {
+        let mut held = self.held();
+        held.entries.remove(&device);
+        held.cleared += 1;
+    }
+
+    /// Forgets every cached PIN, and with it any PIN that is being typed or
+    /// waits for a touch right now.
     pub fn clear(&self) {
         let mut held = self.held();
-        held.entry = None;
+        held.entries.clear();
         held.cleared += 1;
     }
 }
@@ -394,8 +494,21 @@ mod tests {
         let cache = PinCache::new(None);
         cache.store(DEVICE, &pin("123456"));
         assert!(cache.get(2222).is_none());
-        // Seeing another device also ends the memory of the first one.
+        cache.store(2222, &pin("654321"));
+        assert_eq!(
+            cache.get(DEVICE).as_deref().map(String::as_str),
+            Some("123456")
+        );
+        assert_eq!(
+            cache.get(2222).as_deref().map(String::as_str),
+            Some("654321")
+        );
+        cache.clear_device(DEVICE);
         assert!(cache.get(DEVICE).is_none());
+        assert_eq!(
+            cache.get(2222).as_deref().map(String::as_str),
+            Some("654321")
+        );
     }
 
     #[test]
@@ -417,7 +530,7 @@ mod tests {
     /// The entry itself, not what `get` would answer: `get` drops an
     /// expired entry on its own.
     fn holds_a_pin(cache: &PinCache) -> bool {
-        cache.held().entry.is_some()
+        !cache.held().entries.is_empty()
     }
 
     #[test]

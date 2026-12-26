@@ -94,6 +94,7 @@ pub enum Refuse {
     HostMismatch,
 }
 
+#[derive(Clone)]
 pub struct Settings {
     /// What is refused, see [`Refuse`].
     pub refuse: Vec<Refuse>,
@@ -119,9 +120,12 @@ pub struct Settings {
     pub lang: Lang,
 }
 
+type SettingsReloader = Arc<dyn Fn() -> Result<Settings, String> + Send + Sync>;
+
 pub struct Agent {
     token: Arc<dyn Token>,
-    settings: Settings,
+    settings: Arc<std::sync::Mutex<Settings>>,
+    reloader: Option<SettingsReloader>,
     /// Held by the request whose signature is being made, from before the
     /// PIN is asked for until the key has answered: there is one dialog at
     /// a time. Access to the device itself is the token's to guard.
@@ -134,6 +138,8 @@ pub struct Agent {
     marks: Arc<std::sync::Mutex<Marks>>,
     /// Temporary caller-scoped mutes for repetitive background Git fetches.
     snoozes: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    /// Number of background Git requests refused by `[[policy.deny]]` or snooze.
+    denied_count: Arc<AtomicU64>,
     /// Cancelled when the workstation locks, disconnects, or suspends.
     session_cancel: Arc<std::sync::Mutex<CancellationToken>>,
 }
@@ -169,6 +175,8 @@ struct Session {
     peer_pid: Option<u32>,
     /// Calling process chain forwarded by `yubihelper bridge` (e.g. from WSL).
     relayed_chain: Option<Vec<Process>>,
+    /// Terminal emoji mark forwarded by `yubihelper bridge`, if marks are used there.
+    relayed_mark: Option<tags::Mark>,
     /// Sessions the client announced with `session-bind@openssh.com`, verified.
     binds: Vec<Bind>,
 }
@@ -189,15 +197,117 @@ enum Refusal {
 
 impl Agent {
     pub fn new(token: Arc<dyn Token>, settings: Settings) -> Arc<Self> {
+        Self::new_with_reloader(token, settings, None)
+    }
+
+    pub fn new_with_reloader(
+        token: Arc<dyn Token>,
+        settings: Settings,
+        reloader: Option<SettingsReloader>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             token,
-            settings,
+            settings: Arc::new(std::sync::Mutex::new(settings)),
+            reloader,
             signing: Arc::new(Mutex::new(())),
             touch_timeout_ms: Arc::new(AtomicU64::new(DEFAULT_TOUCH_TIMEOUT.as_millis() as u64)),
             marks: Arc::default(),
             snoozes: Arc::default(),
+            denied_count: Arc::new(AtomicU64::new(0)),
             session_cancel: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
         })
+    }
+
+    fn settings(&self) -> Settings {
+        locked(&self.settings).clone()
+    }
+
+    /// Reloads runtime settings from the configuration file; keeps the previous
+    /// settings intact if loading or parsing fails.
+    pub fn reload(&self) -> Result<String, String> {
+        let Some(reloader) = &self.reloader else {
+            return Err("reload is not configured for this agent".into());
+        };
+        let next = reloader()?;
+        let deny_rules = next.deny.len();
+        let require_touch_always = next.require_touch_always;
+        *locked(&self.settings) = next;
+        log::info!(
+            "configuration reloaded (require_touch_always={require_touch_always}, deny_rules={deny_rules})"
+        );
+        Ok(format!(
+            "reloaded (require_touch_always={require_touch_always}, deny_rules={deny_rules})"
+        ))
+    }
+
+    /// Live status summary for `yubihelper status` (never includes PIN bytes).
+    pub async fn status_report(&self) -> String {
+        use std::fmt::Write;
+        let settings = self.settings();
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "yubihelper {} (pid {})",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id()
+        );
+        let keys = self.keys().await.unwrap_or_default();
+        let _ = writeln!(out, "keys: {} active", keys.len());
+        for k in &keys {
+            let _ = writeln!(
+                out,
+                "  - {} ({}, touch={:?})",
+                k.comment,
+                k.key.fingerprint(HashAlg::Sha256),
+                k.touch
+            );
+        }
+        let pins = self.token.pin_status();
+        if pins.is_empty() {
+            let _ = writeln!(out, "pin cache: empty");
+        } else {
+            let parts: Vec<String> = pins
+                .into_iter()
+                .map(|(serial, rem)| match rem {
+                    Some(d) => format!("#{serial} ({}m left)", d.as_secs().div_ceil(60)),
+                    None => format!("#{serial} (forever)"),
+                })
+                .collect();
+            let _ = writeln!(out, "pin cache: {}", parts.join(", "));
+        }
+        let now = Instant::now();
+        let active_snoozes: Vec<String> = {
+            let mut guard = locked(&self.snoozes);
+            guard.retain(|_, until| *until > now);
+            let mut items: Vec<_> = guard
+                .iter()
+                .map(|(caller, until)| {
+                    let mins = until.saturating_duration_since(now).as_secs().div_ceil(60);
+                    format!("{caller} ({mins}m left)")
+                })
+                .collect();
+            items.sort();
+            items
+        };
+        if active_snoozes.is_empty() {
+            let _ = writeln!(out, "snoozes: none");
+        } else {
+            let _ = writeln!(out, "snoozes: {}", active_snoozes.join(", "));
+        }
+        let _ = writeln!(
+            out,
+            "policy: refuse={:?}, require_touch_always={}, deny_rules={}, denied_total={}",
+            settings.refuse,
+            settings.require_touch_always,
+            settings.deny.len(),
+            self.denied_count.load(Ordering::Relaxed),
+        );
+        let _ = writeln!(
+            out,
+            "session lock: {}",
+            platform::session_lock_description()
+        );
+        out
     }
 
     /// Drops the cached PIN and cancels every in-flight or waiting signature
@@ -271,6 +381,7 @@ impl Agent {
         let mut session = Session {
             peer_pid,
             relayed_chain: None,
+            relayed_mark: None,
             binds: Vec::new(),
         };
         let mut codec = LengthDelimitedCodec::new();
@@ -363,13 +474,61 @@ impl Agent {
                     details: std::process::id().to_be_bytes().to_vec().into(),
                 })
             }
+            Request::Extension(extension) if extension.name == "query" => {
+                // RFC 9987 section 4.7: reply with the list of supported extension names.
+                let mut details = Vec::new();
+                for name in [
+                    SESSION_BIND,
+                    tags::EXTENSION,
+                    tags::PID_EXTENSION,
+                    tags::CLIENT_INFO_EXTENSION,
+                    tags::STATUS_EXTENSION,
+                    tags::RELOAD_EXTENSION,
+                ] {
+                    details.extend_from_slice(&(name.len() as u32).to_be_bytes());
+                    details.extend_from_slice(name.as_bytes());
+                }
+                Response::ExtensionResponse(Extension {
+                    name: "query".to_string(),
+                    details: details.into(),
+                })
+            }
+            Request::Extension(extension) if extension.name == tags::STATUS_EXTENSION => {
+                if session.is_forwarded() {
+                    return Response::Failure;
+                }
+                let report = self.status_report().await;
+                Response::ExtensionResponse(Extension {
+                    name: tags::STATUS_EXTENSION.to_string(),
+                    details: report.into_bytes().into(),
+                })
+            }
+            Request::Extension(extension) if extension.name == tags::RELOAD_EXTENSION => {
+                if session.is_forwarded() {
+                    return Response::Failure;
+                }
+                match self.reload() {
+                    Ok(msg) => Response::ExtensionResponse(Extension {
+                        name: tags::RELOAD_EXTENSION.to_string(),
+                        details: msg.into_bytes().into(),
+                    }),
+                    Err(e) => {
+                        log::warn!("config reload failed: {e}");
+                        Response::ExtensionResponse(Extension {
+                            name: tags::RELOAD_EXTENSION.to_string(),
+                            details: format!("error: {e}").into_bytes().into(),
+                        })
+                    }
+                }
+            }
             Request::Extension(extension) if extension.name == tags::CLIENT_INFO_EXTENSION => {
                 if session.relayed_chain.is_some() {
                     return Response::Failure;
                 }
-                match tags::decode_client_info(extension.details.as_ref()) {
-                    Some(chain) => {
+                match tags::decode_client_info_with_mark(extension.details.as_ref()) {
+                    Some((chain, mark)) => {
                         session.relayed_chain = Some(chain);
+                        session.relayed_mark = mark;
                         Response::Success
                     }
                     None => {
@@ -423,7 +582,7 @@ impl Agent {
 
     async fn keys(&self) -> Result<Vec<KeyInfo>, Refusal> {
         let token = self.token.clone();
-        let require_touch_always = self.settings.require_touch_always;
+        let require_touch_always = self.settings().require_touch_always;
         let keys = spawn_blocking(move || token.keys())
             .await
             .map_err(|e| Refusal::Internal(e.to_string()))?
@@ -450,10 +609,10 @@ impl Agent {
     async fn identities(&self) -> Result<Vec<Identity>, Refusal> {
         let keys = self.keys().await?;
         let mut identities = Vec::new();
-        if !self.settings.certificates.is_empty() && !keys.is_empty() {
-            let paths = self.settings.certificates.clone();
+        let cert_paths = self.settings().certificates;
+        if !cert_paths.is_empty() && !keys.is_empty() {
             let slot_keys = keys.clone();
-            let certs = spawn_blocking(move || load_user_certificates(&paths, &slot_keys))
+            let certs = spawn_blocking(move || load_user_certificates(&cert_paths, &slot_keys))
                 .await
                 .unwrap_or_default();
             identities.extend(certs);
@@ -516,7 +675,10 @@ impl Agent {
             .into_iter()
             .find(|k| k.key == key)
             .ok_or(TokenError::UnknownKey)?;
-        let (details, cert_expired) = self.describe(session, &info, &data, cred_cert).await;
+        let settings = self.settings();
+        let (details, cert_expired) = self
+            .describe(session, &info, &data, cred_cert, &settings)
+            .await;
         let text = prompt::render(&details);
         log::info!("signature requested: {}", prompt::summary(&details));
         log::debug!("the dialog of that request:\n{}", text.body);
@@ -525,10 +687,11 @@ impl Agent {
         if cert_expired {
             return Err(Refusal::Policy("the user certificate has expired"));
         }
-        if let Some(reason) = self.refused(&details.target) {
+        if let Some(reason) = refused(&settings, &details.target) {
             return Err(Refusal::Policy(reason));
         }
-        if let Some(reason) = self.denied_or_snoozed(&details) {
+        if let Some(reason) = self.denied_or_snoozed(&settings, &details) {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
             return Err(Refusal::Policy(reason));
         }
 
@@ -538,7 +701,9 @@ impl Agent {
         };
         // Re-check after acquiring the signing lock so queued background
         // fetches are dropped immediately if the user just snoozed that caller.
-        if let Some(reason) = self.denied_or_snoozed(&details) {
+        let settings = self.settings();
+        if let Some(reason) = self.denied_or_snoozed(&settings, &details) {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
             return Err(Refusal::Policy(reason));
         }
 
@@ -551,16 +716,16 @@ impl Agent {
             let mut attending = Attending {
                 abandoned: abandoned.clone(),
                 touch_tx,
-                pin: self.settings.pin.clone(),
+                pin: settings.pin.clone(),
                 details: details.clone(),
             };
             spawn_blocking(move || token.sign(&key, &data, flags, &mut attending))
         };
 
         let mut dialog = TouchDialog::new(
-            self.settings.dialog.as_ref(),
+            settings.dialog.as_ref(),
             &text,
-            self.settings.refuse.contains(&Refuse::NoDialog),
+            settings.refuse.contains(&Refuse::NoDialog),
         );
         let mut touch_started: Option<Instant> = None;
         let reason = loop {
@@ -573,7 +738,7 @@ impl Agent {
                 }
                 Some(()) = touch_rx.recv(), if touch_started.is_none() => {
                     touch_started = Some(Instant::now());
-                    dialog.key_waits(info.touch, self.settings.touch_delay);
+                    dialog.key_waits(info.touch, settings.touch_delay);
                 }
                 end = dialog.ended() => break match end {
                     DialogEnd::Dismissed => "dismissed in the dialog",
@@ -598,13 +763,12 @@ impl Agent {
     /// Only applies to direct local SSH logins carrying a Git command — never
     /// to `SSHSIG` commit signing, never to forwarded agent requests, and never
     /// to auto-approve a signature.
-    fn denied_or_snoozed(&self, details: &Details) -> Option<&'static str> {
+    fn denied_or_snoozed(&self, settings: &Settings, details: &Details) -> Option<&'static str> {
         if details.forwarded || !matches!(details.target, Target::Login { .. }) {
             return None;
         }
         let git = peer::git_request(&details.chain)?;
-        if self
-            .settings
+        if settings
             .deny
             .iter()
             .any(|rule| deny_rule_matches(rule, &git))
@@ -645,21 +809,6 @@ impl Agent {
         );
     }
 
-    /// Why the policy refuses a request for `target`, if it does.
-    fn refused(&self, target: &Target) -> Option<&'static str> {
-        let refuses = |what| self.settings.refuse.contains(&what);
-        match target {
-            Target::Other { .. } if refuses(Refuse::UnknownData) => {
-                Some("the data is neither a login nor an SSH signature")
-            }
-            Target::Login {
-                host: Host::Mismatch,
-                ..
-            } if refuses(Refuse::HostMismatch) => Some("the server of the login is not determined"),
-            _ => None,
-        }
-    }
-
     /// Lets an abandoned signature come to its end by itself.
     ///
     /// Nothing can interrupt a key that is waiting for a touch (see
@@ -692,6 +841,7 @@ impl Agent {
         key: &KeyInfo,
         data: &[u8],
         cred_cert: Option<UserCertInfo>,
+        settings: &Settings,
     ) -> (Details, bool) {
         let (chain, client) = match &session.relayed_chain {
             Some(relayed) => (relayed.clone(), None),
@@ -704,7 +854,10 @@ impl Agent {
                 None => (Vec::new(), None),
             },
         };
-        let mark = locked(&self.marks).of(client);
+        let mark = session
+            .relayed_mark
+            .clone()
+            .unwrap_or_else(|| locked(&self.marks).of(client));
         let mut user_cert = cred_cert;
         let target = match request::purpose(data) {
             Purpose::UserAuth {
@@ -719,7 +872,9 @@ impl Agent {
                 let host_is_signed = host_key.is_some();
                 Target::Login {
                     user,
-                    host: self.host(session, &session_id, host_key, &chain).await,
+                    host: self
+                        .host(session, &session_id, host_key, &chain, settings)
+                        .await,
                     host_is_signed,
                 }
             }
@@ -743,7 +898,7 @@ impl Agent {
             forwarded: session.is_forwarded(),
             touch_timeout: Duration::from_millis(self.touch_timeout_ms.load(Ordering::Relaxed)),
             mark,
-            lang: self.settings.lang,
+            lang: settings.lang,
         };
         (details, cert_expired)
     }
@@ -762,6 +917,7 @@ impl Agent {
         session_id: &[u8],
         signed: Option<HostKey>,
         chain: &[Process],
+        settings: &Settings,
     ) -> Host {
         let host_key = match (session.binds.last(), signed) {
             (Some(bind), _) if bind.session_id != session_id => return Host::Mismatch,
@@ -772,7 +928,7 @@ impl Agent {
             (None, None) => return Host::Unbound,
         };
 
-        let files = self.settings.known_hosts.clone();
+        let files = settings.known_hosts.clone();
         let known = spawn_blocking(move || HostKeys::load(&files))
             .await
             .unwrap_or_else(|_| HostKeys::load(&[]));
@@ -794,7 +950,7 @@ impl Agent {
         }
 
         match &host_key.identity {
-            HostIdentity::Key(key) => self.named(&known, key, chain).await,
+            HostIdentity::Key(key) => self.named(&known, key, chain, settings).await,
             HostIdentity::Certificate(certificate) => {
                 let authority = fingerprint(&certificate.authority);
                 let principals = certificate
@@ -809,7 +965,10 @@ impl Agent {
                 }
                 // As `ssh` does with a certificate it cannot accept: the key
                 // in it is looked up like any other host key.
-                match self.named(&known, &certificate.public_key, chain).await {
+                match self
+                    .named(&known, &certificate.public_key, chain, settings)
+                    .await
+                {
                     Host::NotKnown { .. } => Host::BadCertificate { authority },
                     host => host,
                 }
@@ -818,7 +977,13 @@ impl Agent {
     }
 
     /// Names a host by its key, as `known_hosts` lists it.
-    async fn named(&self, known: &HostKeys, key: &KeyData, chain: &[Process]) -> Host {
+    async fn named(
+        &self,
+        known: &HostKeys,
+        key: &KeyData,
+        chain: &[Process],
+        settings: &Settings,
+    ) -> Host {
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
 
         let target = chain
@@ -826,8 +991,8 @@ impl Agent {
             .map(|client| ClientTarget::from_cmdline(&client.cmdline))
             .unwrap_or_default();
         let mut candidates = target.candidates();
-        let ssh_configs = self.settings.ssh_configs.clone();
-        let known_hosts = self.settings.known_hosts.clone();
+        let ssh_configs = settings.ssh_configs.clone();
+        let known_hosts = settings.known_hosts.clone();
         let config_hosts = spawn_blocking(move || SshConfigHosts::load(&ssh_configs, &known_hosts))
             .await
             .unwrap_or_default();
@@ -836,7 +1001,7 @@ impl Agent {
             candidates.extend(config_hosts.candidates().iter().cloned());
             found = known.lookup(key, &candidates);
         }
-        if found == HostMatch::KnownHashed && self.settings.resolve_with_ssh {
+        if found == HostMatch::KnownHashed && settings.resolve_with_ssh {
             candidates.extend(target.resolved_candidates().await);
             found = known.lookup(key, &candidates);
         }
@@ -848,6 +1013,21 @@ impl Agent {
             HostMatch::KnownHashed => Host::KnownHashed { fingerprint },
             HostMatch::Unknown => Host::NotKnown { fingerprint },
         }
+    }
+}
+
+/// Why the policy refuses a request for `target`, if it does.
+fn refused(settings: &Settings, target: &Target) -> Option<&'static str> {
+    let refuses = |what| settings.refuse.contains(&what);
+    match target {
+        Target::Other { .. } if refuses(Refuse::UnknownData) => {
+            Some("the data is neither a login nor an SSH signature")
+        }
+        Target::Login {
+            host: Host::Mismatch,
+            ..
+        } if refuses(Refuse::HostMismatch) => Some("the server of the login is not determined"),
+        _ => None,
     }
 }
 
@@ -1017,6 +1197,14 @@ fn bind_session(session: &mut Session, extension: &Extension) -> Response {
     }
     match Bind::decode(extension.details.as_ref()) {
         Ok(bind) => {
+            if session
+                .binds
+                .iter()
+                .any(|existing| existing.session_id == bind.session_id)
+            {
+                log::warn!("session-bind refused: duplicate session id in chain");
+                return Response::Failure;
+            }
             session.binds.push(bind);
             Response::Success
         }
@@ -1278,19 +1466,22 @@ pub fn listen(listener: std::os::unix::net::UnixListener) -> io::Result<UnixList
 }
 
 /// Bridges a local Unix socket (for example inside WSL2) to a remote agent
-/// reached through `relay` (such as `npiperelay.exe`), forwarding the real
-/// local process chain via `client-info@yubihelper` before proxying bytes.
+/// reached through `relay` (such as `npiperelay.exe`), handling `tag@yubihelper`
+/// locally for real Linux `ssh` PIDs and forwarding both the process chain and
+/// terminal emoji mark via `client-info@yubihelper`.
 #[cfg(unix)]
 pub async fn serve_bridge(
     listener: UnixListener,
     relay: Arc<Vec<std::ffi::OsString>>,
 ) -> io::Result<()> {
+    let marks: Arc<std::sync::Mutex<Marks>> = Arc::default();
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
                 let relay = relay.clone();
+                let marks = marks.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = bridge_connection(stream, &relay).await {
+                    if let Err(e) = bridge_connection(stream, &relay, &marks).await {
                         log::debug!("bridge connection ended: {e}");
                     }
                 });
@@ -1304,7 +1495,11 @@ pub async fn serve_bridge(
 }
 
 #[cfg(unix)]
-async fn bridge_connection(stream: UnixStream, relay: &[std::ffi::OsString]) -> io::Result<()> {
+async fn bridge_connection(
+    mut stream: UnixStream,
+    relay: &[std::ffi::OsString],
+    marks: &Arc<std::sync::Mutex<Marks>>,
+) -> io::Result<()> {
     use std::process::Stdio;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1316,12 +1511,69 @@ async fn bridge_connection(stream: UnixStream, relay: &[std::ffi::OsString]) -> 
         );
         return Ok(());
     }
-    let chain = match peer.pid().and_then(|pid| u32::try_from(pid).ok()) {
-        Some(pid) => spawn_blocking(move || peer::process_chain(pid))
+    let peer_pid = peer.pid().and_then(|pid| u32::try_from(pid).ok());
+
+    // Peek the first protocol frame so `yubihelper tag` (from `Match exec`) can
+    // be answered locally against the real WSL Linux PID without spawning relay.
+    let mut first_len_buf = [0u8; 4];
+    if let Err(e) = stream.read_exact(&mut first_len_buf).await {
+        return if e.kind() == io::ErrorKind::UnexpectedEof {
+            Ok(())
+        } else {
+            Err(e)
+        };
+    }
+    let first_len = u32::from_be_bytes(first_len_buf) as usize;
+    if first_len > MAX_MESSAGE_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized client frame",
+        ));
+    }
+    let mut first_frame = vec![0u8; first_len];
+    stream.read_exact(&mut first_frame).await?;
+
+    if is_tag_extension_frame(&first_frame) {
+        let reply = if let Some(helper) = peer_pid {
+            let marks = marks.clone();
+            match spawn_blocking(move || {
+                let owner = peer::invoker(helper)
+                    .ok_or_else(|| io::Error::other("the asking process is gone"))?;
+                locked(&marks).issue(owner, tags::system_random, |process| {
+                    peer::identify(process.pid) == Some(process)
+                })
+            })
+            .await
+            {
+                Ok(Ok((mark, fresh))) => {
+                    let body = tags::encode_reply(&mark, fresh);
+                    let mut out = vec![tags::AGENT_EXTENSION_RESPONSE];
+                    out.extend_from_slice(&(tags::EXTENSION.len() as u32).to_be_bytes());
+                    out.extend_from_slice(tags::EXTENSION.as_bytes());
+                    out.extend_from_slice(&body);
+                    out
+                }
+                _ => vec![5u8], // SSH_AGENT_FAILURE
+            }
+        } else {
+            vec![5u8]
+        };
+        stream
+            .write_all(&(reply.len() as u32).to_be_bytes())
+            .await?;
+        stream.write_all(&reply).await?;
+        stream.flush().await?;
+        return Ok(());
+    }
+
+    let (chain, client_id) = match peer_pid {
+        Some(pid) => spawn_blocking(move || (peer::process_chain(pid), peer::identify(pid)))
             .await
             .unwrap_or_default(),
-        None => Vec::new(),
+        None => (Vec::new(), None),
     };
+    let mark = locked(marks).of(client_id);
+
     let (program, args) = relay
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty relay command"))?;
@@ -1342,7 +1594,7 @@ async fn bridge_connection(stream: UnixStream, relay: &[std::ffi::OsString]) -> 
         .ok_or_else(|| io::Error::other("relay stdout unavailable"))?;
 
     if !chain.is_empty() {
-        let details = tags::encode_client_info(&chain);
+        let details = tags::encode_client_info_with_mark(&chain, &mark);
         let mut msg = vec![tags::AGENTC_EXTENSION];
         msg.extend_from_slice(&(tags::CLIENT_INFO_EXTENSION.len() as u32).to_be_bytes());
         msg.extend_from_slice(tags::CLIENT_INFO_EXTENSION.as_bytes());
@@ -1383,6 +1635,11 @@ async fn bridge_connection(stream: UnixStream, relay: &[std::ffi::OsString]) -> 
         }
     }
 
+    // Forward the first frame we already read before streaming the rest.
+    child_stdin.write_all(&first_len_buf).await?;
+    child_stdin.write_all(&first_frame).await?;
+    child_stdin.flush().await?;
+
     let (mut client_read, mut client_write) = tokio::io::split(stream);
     let to_remote = async {
         let _ = tokio::io::copy(&mut client_read, &mut child_stdin).await;
@@ -1395,6 +1652,21 @@ async fn bridge_connection(stream: UnixStream, relay: &[std::ffi::OsString]) -> 
     tokio::join!(to_remote, to_client);
     let _ = child.wait().await;
     Ok(())
+}
+
+#[cfg(unix)]
+fn is_tag_extension_frame(frame: &[u8]) -> bool {
+    let Some((&tag, rest)) = frame.split_first() else {
+        return false;
+    };
+    if tag != tags::AGENTC_EXTENSION {
+        return false;
+    }
+    let Some((len_bytes, rest)) = rest.split_first_chunk::<4>() else {
+        return false;
+    };
+    let len = u32::from_be_bytes(*len_bytes) as usize;
+    rest.len() == len && rest == tags::EXTENSION.as_bytes()
 }
 
 /// A named pipe listener on Windows whose DACL grants access only to the

@@ -54,14 +54,11 @@ pub fn report(config: &Config, config_path: Option<&Path>) -> String {
         config.policy.require_touch_always,
         config.policy.deny.len(),
     );
-    if platform::SESSION_LOCK_SUPPORTED {
-        let _ = writeln!(out, "[OK]   session-lock PIN wipe: enabled");
-    } else {
-        let _ = writeln!(
-            out,
-            "[INFO] session-lock PIN wipe: not supported on this platform"
-        );
-    }
+    let _ = writeln!(
+        out,
+        "[OK]   session-lock PIN wipe: {}",
+        platform::session_lock_description()
+    );
 
     // Agent socket / named pipe
     let socket = platform::normalize_socket_path(&config.socket_path())
@@ -108,8 +105,12 @@ pub fn report(config: &Config, config_path: Option<&Path>) -> String {
 
     // YubiKey PIV slots
     let mut loaded_keys: Option<Vec<SlotKey>> = None;
-    match PivToken::new(config.serial, config.slots.as_deref(), PinCache::new(None))
-        .and_then(|t| t.slot_keys())
+    match PivToken::new_multi(
+        config.allowed_serials().as_deref(),
+        config.slots.as_deref(),
+        PinCache::new(None),
+    )
+    .and_then(|t| t.slot_keys())
     {
         Ok(keys) if keys.is_empty() => {
             let _ = writeln!(
@@ -133,7 +134,8 @@ pub fn report(config: &Config, config_path: Option<&Path>) -> String {
                 }
                 let _ = writeln!(
                     out,
-                    "       slot {}: {alg} {fp} | touch={:?} | pin={:?}{note}",
+                    "       #{} slot {}: {alg} {fp} | touch={:?} | pin={:?}{note}",
+                    key.serial,
                     slot_name(key.slot),
                     key.touch,
                     key.pin_policy,

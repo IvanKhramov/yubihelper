@@ -6,9 +6,13 @@ limitations. For installing see the [README](README.md).
 ## Running the agent
 
 ```sh
-yubihelper doctor           # check config, running agent, YubiKey slots, certs, known_hosts
-yubihelper keys             # public keys found on the YubiKey, for authorized_keys
-eval $(yubihelper agent)    # listens on $XDG_RUNTIME_DIR/yubihelper/agent.sock
+yubihelper doctor              # check config, running agent, YubiKey slots, certs, known_hosts
+yubihelper status              # live status: active keys, PIN cache TTLs, snoozes, denied count
+yubihelper reload              # hot-reload config.toml without restarting (or send SIGHUP on Unix)
+yubihelper forget              # drop cached PINs and active snoozes (equivalent to ssh-add -D)
+yubihelper install --dry-run   # preview OS autostart setup (systemd, LaunchAgent, Task Scheduler)
+yubihelper keys                # public keys found on connected YubiKey(s), for authorized_keys
+eval $(yubihelper agent)       # listens on $XDG_RUNTIME_DIR/yubihelper/agent.sock
 ```
 
 `yubihelper agent` is started the way `ssh-agent` is: it goes to the
@@ -202,8 +206,9 @@ a native speaker.
 
 ```toml
 socket = "~/.yubihelper/agent.sock"
-serial = 12345678        # which YubiKey, when several are connected
-slots = ["9a"]           # the keys to offer; default: every slot that has a certificate
+serial = 12345678                  # optional: restrict to one YubiKey
+serials = [12345678, 87654321]     # optional: allow primary + backup YubiKeys (omit to allow all connected)
+slots = ["9a"]                     # the keys to offer; default: every slot that has a certificate
 certificates = ["~/.ssh/id_piv-cert.pub"] # optional OpenSSH user certificate files
 pin_cache_ttl = "8h"     # since the PIN was typed: seconds, a span, or "forever" (until exit or `ssh-add -D`); default "8h"; 0: ask every time
 

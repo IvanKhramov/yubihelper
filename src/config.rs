@@ -15,8 +15,12 @@ use crate::platform;
 pub struct Config {
     /// Agent socket path.
     pub socket: Option<PathBuf>,
-    /// Use the YubiKey with this serial number; required when several are connected.
+    /// Use the YubiKey with this serial number.
     pub serial: Option<u32>,
+    /// Allow multiple YubiKeys (for example a primary and a backup key).
+    /// When both `serial` and `serials` are unset, every connected YubiKey is
+    /// offered with an independent per-device PIN cache.
+    pub serials: Vec<u32>,
     /// PIV slots to offer, as hex numbers such as "9a". Default: every slot with a certificate.
     pub slots: Option<Vec<String>>,
     /// SSH user certificate files to offer alongside the YubiKey's keys.
@@ -175,6 +179,21 @@ impl Config {
 
     pub fn certificates(&self) -> Vec<PathBuf> {
         self.certificates.iter().map(|p| expand_home(p)).collect()
+    }
+
+    /// Serial numbers allowed by configuration, or `None` for any connected YubiKey.
+    pub fn allowed_serials(&self) -> Option<Vec<u32>> {
+        if !self.serials.is_empty() {
+            let mut list = self.serials.clone();
+            if let Some(single) = self.serial
+                && !list.contains(&single)
+            {
+                list.push(single);
+            }
+            Some(list)
+        } else {
+            self.serial.map(|s| vec![s])
+        }
     }
 }
 

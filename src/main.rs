@@ -21,12 +21,15 @@ use yubihelper::daemon::Fork;
 use yubihelper::daemon::{self, Shell};
 use yubihelper::doctor;
 use yubihelper::i18n::Lang;
+use yubihelper::install::{self, InstallOptions};
 use yubihelper::pin::{self, PinCache, PinEntry, PinLife};
 use yubihelper::platform;
 use yubihelper::probe;
 use yubihelper::prompt::{self, Dialog};
 use yubihelper::tags;
 use yubihelper::token::piv::{PivToken, slot_name};
+#[cfg(windows)]
+use yubihelper::tray::{self, TrayCallbacks};
 use yubihelper::ui;
 
 /// SSH agent for YubiKey PIV keys with a touch prompt that shows who is asking.
@@ -49,6 +52,45 @@ enum Command {
     Keys,
     /// Check configuration, running agent, YubiKey slots, certificates and known_hosts.
     Doctor,
+    /// Query live status of the running agent (keys, PIN cache TTL, snoozes, policy).
+    Status {
+        /// Agent socket or named pipe; overrides the configuration file.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Reload the configuration file of the running agent without restarting.
+    Reload {
+        /// Agent socket or named pipe; overrides the configuration file.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Drop cached PINs and active background-fetch snoozes on the running agent.
+    Forget {
+        /// Agent socket or named pipe; overrides the configuration file.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Install an idempotent OS autostart entry (systemd, LaunchAgent, or Task Scheduler).
+    Install {
+        /// Preview the planned changes without modifying the system.
+        #[arg(long)]
+        dry_run: bool,
+        /// Custom socket or named pipe path for the installed service.
+        #[arg(short = 'a', long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// On Linux/WSL2, install `yubihelper bridge` with the given relay command.
+        #[arg(long = "bridge", num_args = 1.., value_name = "COMMAND")]
+        bridge_relay: Vec<OsString>,
+    },
+    /// Remove yubihelper's own OS autostart entry.
+    Uninstall {
+        /// Preview the planned removal without modifying the system.
+        #[arg(long)]
+        dry_run: bool,
+        /// On Linux/WSL2, remove the bridge service instead of the native agent service.
+        #[arg(long)]
+        bridge: bool,
+    },
     /// Print the mark of the calling ssh; for `Match exec` in ssh_config.
     Tag {
         /// Shown after the mark, for example the host name (`%h`).
@@ -113,6 +155,10 @@ struct AgentOptions {
     #[cfg(windows)]
     #[arg(long, hide = true)]
     background_child: bool,
+    /// Disable the Windows system tray icon.
+    #[cfg(windows)]
+    #[arg(long)]
+    no_tray: bool,
     /// Run this command with the agent in its environment; the agent stops
     /// when the command ends.
     #[arg(trailing_var_arg = true, value_name = "COMMAND")]
@@ -151,6 +197,48 @@ fn main() -> anyhow::Result<()> {
         Command::Agent(options) => run_agent(&config, cli.config.as_deref(), options),
         Command::Keys => print_keys(&config),
         Command::Doctor => run_doctor(&config, cli.config.as_deref()),
+        Command::Status { socket } => {
+            let path = socket.unwrap_or_else(|| config.socket_path());
+            let status = tags::request_status(&path)
+                .with_context(|| format!("querying agent status at {}", path.display()))?;
+            print!("{status}");
+            Ok(())
+        }
+        Command::Reload { socket } => {
+            let path = socket.unwrap_or_else(|| config.socket_path());
+            let reply = tags::request_reload(&path)
+                .with_context(|| format!("reloading agent at {}", path.display()))?;
+            println!("{reply}");
+            if reply.starts_with("error:") {
+                anyhow::bail!("{reply}");
+            }
+            Ok(())
+        }
+        Command::Forget { socket } => {
+            let path = socket.unwrap_or_else(|| config.socket_path());
+            tags::request_forget(&path)
+                .with_context(|| format!("clearing cached PIN at {}", path.display()))?;
+            println!("cached PINs and active snoozes cleared");
+            Ok(())
+        }
+        Command::Install {
+            dry_run,
+            socket,
+            bridge_relay,
+        } => {
+            let output = install::install(&InstallOptions {
+                dry_run,
+                socket,
+                bridge_relay,
+            })?;
+            print!("{output}");
+            Ok(())
+        }
+        Command::Uninstall { dry_run, bridge } => {
+            let output = install::uninstall(dry_run, bridge)?;
+            print!("{output}");
+            Ok(())
+        }
         Command::Dialog { kind } => std::process::exit(show_dialog(kind)),
         Command::Tag {
             label,
@@ -175,8 +263,8 @@ fn token(config: &Config, life: Option<PinLife>) -> anyhow::Result<PivToken> {
         Some(life) => life.ttl(),
         None => config.pin_cache_ttl(),
     };
-    Ok(PivToken::new(
-        config.serial,
+    Ok(PivToken::new_multi(
+        config.allowed_serials().as_deref(),
         config.slots.as_deref(),
         PinCache::new(ttl),
     )?)
@@ -292,10 +380,21 @@ fn agent_settings(config: &Config, lang: Lang) -> Settings {
     }
 }
 
+fn make_reloader(
+    config_path: Option<&Path>,
+    lang: Lang,
+) -> Arc<dyn Fn() -> Result<Settings, String> + Send + Sync> {
+    let path = config_path.map(Path::to_path_buf);
+    Arc::new(move || {
+        let cfg = Config::load(path.as_deref()).map_err(|e| format!("{e:#}"))?;
+        Ok(agent_settings(&cfg, lang))
+    })
+}
+
 #[cfg(unix)]
 fn run_agent(
     config: &Config,
-    _config_path: Option<&Path>,
+    config_path: Option<&Path>,
     options: AgentOptions,
 ) -> anyhow::Result<()> {
     let shell = if options.csh {
@@ -315,9 +414,10 @@ fn run_agent(
             .context("resolving the socket path")?;
     // The language of the terminal the agent is started from.
     let lang = Lang::from_env();
-    let agent = Agent::new(
+    let agent = Agent::new_with_reloader(
         Arc::new(token(config, options.life)?.with_language(lang)),
         agent_settings(config, lang),
+        Some(make_reloader(config_path, lang)),
     );
     let for_lock = agent.clone();
     platform::watch_session_lock(Arc::new(move || for_lock.lock_session()));
@@ -393,6 +493,7 @@ fn run_agent(
         let mut terminate = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut hangup = signal(SignalKind::hangup())?;
+        let reload_agent = agent.clone();
         let orphaned = async {
             match watched_parent {
                 Some(parent) => {
@@ -403,12 +504,22 @@ fn run_agent(
                 None => std::future::pending().await,
             }
         };
-        let result = tokio::select! {
-            result = agent.serve(listener) => result.context("serving"),
-            _ = terminate.recv() => Ok(()),
-            _ = interrupt.recv() => Ok(()),
-            _ = hangup.recv() => Ok(()),
-            () = orphaned => Ok(()),
+        let serve = agent.serve(listener);
+        tokio::pin!(serve);
+        tokio::pin!(orphaned);
+        let result = loop {
+            tokio::select! {
+                result = &mut serve => break result.context("serving"),
+                _ = terminate.recv() => break Ok(()),
+                _ = interrupt.recv() => break Ok(()),
+                _ = hangup.recv() => {
+                    match reload_agent.reload() {
+                        Ok(msg) => log::info!("SIGHUP: {msg}"),
+                        Err(e) => log::warn!("SIGHUP reload failed, keeping previous config: {e}"),
+                    }
+                }
+                () = &mut orphaned => break Ok(()),
+            }
         };
         socket_file.remove(&path);
         result
@@ -509,12 +620,28 @@ fn run_agent(
     }
 
     let lang = Lang::from_env();
-    let agent = Agent::new(
+    let agent = Agent::new_with_reloader(
         Arc::new(token(config, options.life)?.with_language(lang)),
         agent_settings(config, lang),
+        Some(make_reloader(config_path, lang)),
     );
     let for_lock = agent.clone();
     platform::watch_session_lock(Arc::new(move || for_lock.lock_session()));
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    if !options.no_tray {
+        let on_forget_agent = agent.clone();
+        let on_reload_agent = agent.clone();
+        let on_quit_token = shutdown.clone();
+        tray::start(TrayCallbacks {
+            on_forget: Arc::new(move || on_forget_agent.lock_session()),
+            on_reload: Arc::new(move || {
+                if let Err(e) = on_reload_agent.reload() {
+                    log::warn!("tray reload failed: {e}");
+                }
+            }),
+            on_quit: Arc::new(move || on_quit_token.cancel()),
+        });
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -529,6 +656,7 @@ fn run_agent(
         tokio::select! {
             result = agent.serve(listener) => result.context("serving"),
             _ = tokio::signal::ctrl_c() => Ok(()),
+            _ = shutdown.cancelled() => Ok(()),
         }
     });
     runtime.shutdown_timeout(Duration::from_secs(1));

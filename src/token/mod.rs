@@ -88,4 +88,9 @@ pub trait Token: Send + Sync + 'static {
 
     /// Drops cached secrets such as the PIN.
     fn forget(&self) {}
+
+    /// Remaining PIN cache lifetimes per device serial, for `yubihelper status`.
+    fn pin_status(&self) -> Vec<(u32, Option<std::time::Duration>)> {
+        Vec::new()
+    }
 }

@@ -2291,3 +2291,143 @@ async fn configured_user_certificates_are_offered_and_expired_ones_skipped() {
     .expect("login with agent-offered certificate succeeds");
     assert!(output.contains("agent-cert-ok"), "{output}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn query_status_reload_and_unknown_extensions_work() {
+    use ssh_agent_lib::proto::{Extension, Request, Response};
+    use ssh_agent_lib::ssh_encoding::{Decode, Encode};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    fn roundtrip(stream: &mut StdUnixStream, req: &Request) -> Response {
+        let mut payload = Vec::new();
+        req.encode(&mut payload).unwrap();
+        stream
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&payload).unwrap();
+        stream.flush().unwrap();
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).unwrap();
+        let mut reply = vec![0u8; u32::from_be_bytes(len) as usize];
+        stream.read_exact(&mut reply).unwrap();
+        Response::decode(&mut reply.as_slice()).unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", KEY_COMMENT, "-f"])
+        .arg(path("key")))
+    .await
+    .unwrap();
+    let key = PrivateKey::read_openssh_file(&path("key")).unwrap();
+    std::fs::remove_file(path("key")).unwrap();
+    let token = Arc::new(SoftToken {
+        key,
+        touch: TouchPolicy::Always,
+        pin_wait: Duration::ZERO,
+        touch_wait: Duration::ZERO,
+        never_touched: AtomicBool::new(false),
+        asks_for_pin: AtomicBool::new(false),
+        pins: std::sync::Mutex::new(Vec::new()),
+        busy: AtomicBool::new(false),
+        overlaps: AtomicUsize::new(0),
+        signatures: AtomicUsize::new(0),
+    });
+
+    let cfg_path = path("config.toml");
+    std::fs::write(&cfg_path, "[policy]\nrequire_touch_always = false\n").unwrap();
+    let initial = Settings {
+        refuse: Vec::new(),
+        require_touch_always: false,
+        deny: Vec::new(),
+        dialog: None,
+        pin: PinEntry::builtin(),
+        touch_delay: Duration::ZERO,
+        known_hosts: Vec::new(),
+        ssh_configs: Vec::new(),
+        certificates: Vec::new(),
+        resolve_with_ssh: false,
+        lang: Lang::En,
+    };
+    let cfg_for_reload = cfg_path.clone();
+    let reloader = Arc::new(move || {
+        let cfg = yubihelper::config::Config::load(Some(&cfg_for_reload))
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(Settings {
+            refuse: cfg.policy.refuse.clone(),
+            require_touch_always: cfg.policy.require_touch_always,
+            deny: cfg.policy.deny.clone(),
+            dialog: None,
+            pin: PinEntry::builtin(),
+            touch_delay: Duration::ZERO,
+            known_hosts: Vec::new(),
+            ssh_configs: Vec::new(),
+            certificates: Vec::new(),
+            resolve_with_ssh: false,
+            lang: Lang::En,
+        })
+    });
+
+    let socket = path("agent.sock");
+    let listener = agent::bind(&socket).unwrap();
+    tokio::spawn(Agent::new_with_reloader(token, initial, Some(reloader)).serve(listener));
+
+    let socket_clone = socket.clone();
+    let cfg_clone = cfg_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut s = StdUnixStream::connect(&socket_clone).unwrap();
+
+        // RFC 9987 `query` extension lists supported extensions.
+        match roundtrip(
+            &mut s,
+            &Request::Extension(Extension {
+                name: "query".to_owned(),
+                details: Vec::new().into(),
+            }),
+        ) {
+            Response::ExtensionResponse(ext) => {
+                assert_eq!(ext.name, "query");
+                let body = String::from_utf8_lossy(ext.details.as_ref());
+                assert!(body.contains("session-bind@openssh.com"));
+                assert!(body.contains("status@yubihelper"));
+            }
+            other => panic!("unexpected query response: {other:?}"),
+        }
+
+        // Unknown extension returns Failure.
+        assert!(matches!(
+            roundtrip(
+                &mut s,
+                &Request::Extension(Extension {
+                    name: "unknown@example.com".to_owned(),
+                    details: Vec::new().into(),
+                })
+            ),
+            Response::Failure
+        ));
+
+        // Status reports active key and initial policy.
+        let status = yubihelper::tags::request_status(&socket_clone).unwrap();
+        assert!(status.contains("keys: 1 active"), "{status}");
+        assert!(status.contains("require_touch_always=false"), "{status}");
+
+        // Valid config update reloads live.
+        std::fs::write(&cfg_clone, "[policy]\nrequire_touch_always = true\n").unwrap();
+        let reloaded = yubihelper::tags::request_reload(&socket_clone).unwrap();
+        assert!(reloaded.contains("require_touch_always=true"), "{reloaded}");
+
+        // Broken config keeps previous valid settings intact.
+        std::fs::write(&cfg_clone, "not valid toml = = =").unwrap();
+        let err = yubihelper::tags::request_reload(&socket_clone).unwrap();
+        assert!(err.starts_with("error:"), "{err}");
+        let after = yubihelper::tags::request_status(&socket_clone).unwrap();
+        assert!(after.contains("require_touch_always=true"), "{after}");
+
+        // Forget succeeds cleanly.
+        yubihelper::tags::request_forget(&socket_clone).unwrap();
+    })
+    .await
+    .unwrap();
+}

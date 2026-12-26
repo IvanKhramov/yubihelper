@@ -21,12 +21,16 @@ pub const EXTENSION: &str = "tag@yubihelper";
 /// The agent extension that tells the process id of the agent: `uint32 pid`.
 pub const PID_EXTENSION: &str = "pid@yubihelper";
 /// Extension used by `yubihelper bridge` (e.g. from WSL) to pass the real
-/// calling process chain on a relayed connection.
+/// calling process chain (and optional terminal emoji mark) on a relayed connection.
 pub const CLIENT_INFO_EXTENSION: &str = "client-info@yubihelper";
+/// Local control extension returning a JSON/text status summary of the running agent.
+pub const STATUS_EXTENSION: &str = "status@yubihelper";
+/// Local control extension asking the running agent to reload its configuration file.
+pub const RELOAD_EXTENSION: &str = "reload@yubihelper";
 
 /// Agent protocol message numbers.
 pub(crate) const AGENTC_EXTENSION: u8 = 27;
-const AGENT_EXTENSION_RESPONSE: u8 = 29;
+pub(crate) const AGENT_EXTENSION_RESPONSE: u8 = 29;
 
 /// Emoji that are one character each, look unlike each other also in one
 /// colour, and that terminals have shown for years.
@@ -184,6 +188,15 @@ fn take_u32(input: &mut &[u8]) -> Option<u32> {
 
 /// Encodes a process chain for the `client-info@yubihelper` extension.
 pub fn encode_client_info(chain: &[Process]) -> Vec<u8> {
+    encode_client_info_with_mark(chain, &Mark::Unused)
+}
+
+const CLIENT_INFO_MARK_TAG: u8 = 0x01;
+
+/// Encodes a process chain and an optional relayed terminal mark for
+/// `client-info@yubihelper`. Backward-compatible with v1 decoders when
+/// `mark` is [`Mark::Unused`].
+pub fn encode_client_info_with_mark(chain: &[Process], mark: &Mark) -> Vec<u8> {
     let capped = &chain[..chain.len().min(MAX_RELAYED_PROCESSES)];
     let mut out = (capped.len() as u32).to_be_bytes().to_vec();
     for process in capped {
@@ -195,11 +208,28 @@ pub fn encode_client_info(chain: &[Process]) -> Vec<u8> {
             push_string(&mut out, arg);
         }
     }
+    match mark {
+        Mark::Unused => {}
+        Mark::Missing => {
+            out.push(CLIENT_INFO_MARK_TAG);
+            out.push(0);
+        }
+        Mark::Present(text) => {
+            out.push(CLIENT_INFO_MARK_TAG);
+            out.push(1);
+            push_string(&mut out, text);
+        }
+    }
     out
 }
 
 /// Decodes a `client-info@yubihelper` payload; `None` if malformed or oversized.
-pub fn decode_client_info(mut input: &[u8]) -> Option<Vec<Process>> {
+pub fn decode_client_info(input: &[u8]) -> Option<Vec<Process>> {
+    decode_client_info_with_mark(input).map(|(chain, _)| chain)
+}
+
+/// Decodes a `client-info@yubihelper` payload together with an optional relayed mark.
+pub fn decode_client_info_with_mark(mut input: &[u8]) -> Option<(Vec<Process>, Option<Mark>)> {
     let count = take_u32(&mut input)? as usize;
     if count == 0 || count > MAX_RELAYED_PROCESSES {
         return None;
@@ -226,7 +256,31 @@ pub fn decode_client_info(mut input: &[u8]) -> Option<Vec<Process>> {
         }
         chain.push(Process { pid, name, cmdline });
     }
-    input.is_empty().then_some(chain)
+    if input.is_empty() {
+        return Some((chain, None));
+    }
+    let (&tag, rest) = input.split_first()?;
+    if tag != CLIENT_INFO_MARK_TAG {
+        return None;
+    }
+    let (&kind, mut rest) = rest.split_first()?;
+    let mark = match kind {
+        0 => {
+            if !rest.is_empty() {
+                return None;
+            }
+            Mark::Missing
+        }
+        1 => {
+            let bytes = take_string(&mut rest)?;
+            if !rest.is_empty() || bytes.len() > MAX_RELAYED_TEXT {
+                return None;
+            }
+            Mark::Present(std::str::from_utf8(bytes).ok()?.to_owned())
+        }
+        _ => return None,
+    };
+    Some((chain, Some(mark)))
 }
 
 fn take_string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
@@ -300,13 +354,59 @@ pub fn agent_pid<S: Read + Write>(stream: S) -> io::Result<u32> {
     }
 }
 
+/// Requests a live status report from the running agent at `socket`.
+pub fn request_status(socket: &Path) -> io::Result<String> {
+    let bytes = ask_with_limit(connect(socket)?, STATUS_EXTENSION, 64 * 1024)?;
+    String::from_utf8(bytes).map_err(|_| malformed())
+}
+
+/// Asks the running agent at `socket` to reload its configuration file.
+pub fn request_reload(socket: &Path) -> io::Result<String> {
+    let bytes = ask_with_limit(connect(socket)?, RELOAD_EXTENSION, 8 * 1024)?;
+    String::from_utf8(bytes).map_err(|_| malformed())
+}
+
+/// Sends `SSH_AGENTC_REMOVE_ALL_IDENTITIES` (`ssh-add -D`) to drop cached PINs
+/// and active snoozes.
+pub fn request_forget(socket: &Path) -> io::Result<()> {
+    let mut stream = connect(socket)?;
+    // SSH_AGENTC_REMOVE_ALL_IDENTITIES = 19
+    let msg = [19u8];
+    stream.write_all(&(msg.len() as u32).to_be_bytes())?;
+    stream.write_all(&msg)?;
+    stream.flush()?;
+
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 || len > 1024 {
+        return Err(malformed());
+    }
+    let mut reply = vec![0u8; len];
+    stream.read_exact(&mut reply)?;
+    // SSH_AGENT_SUCCESS = 6
+    if reply == [6u8] {
+        Ok(())
+    } else {
+        Err(io::Error::other("agent refused forget request"))
+    }
+}
+
 fn malformed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "unexpected answer")
 }
 
 /// Sends an extension request without a body and returns the body of the
 /// answer.
-fn ask<S: Read + Write>(mut stream: S, extension: &str) -> io::Result<Vec<u8>> {
+fn ask<S: Read + Write>(stream: S, extension: &str) -> io::Result<Vec<u8>> {
+    ask_with_limit(stream, extension, 1024)
+}
+
+fn ask_with_limit<S: Read + Write>(
+    mut stream: S,
+    extension: &str,
+    max_len: usize,
+) -> io::Result<Vec<u8>> {
     let mut message = vec![AGENTC_EXTENSION];
     message.extend_from_slice(&(extension.len() as u32).to_be_bytes());
     message.extend_from_slice(extension.as_bytes());
@@ -317,7 +417,7 @@ fn ask<S: Read + Write>(mut stream: S, extension: &str) -> io::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     stream.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > 1024 {
+    if len > max_len {
         return Err(malformed());
     }
     let mut answer = vec![0u8; len];
@@ -440,8 +540,8 @@ mod tests {
                 name: "ssh".into(),
                 cmdline: vec![
                     "/usr/bin/ssh".into(),
-                    "git@fox.flant.com".into(),
-                    "git-upload-pack 'team/juliett/krr.git'".into(),
+                    "git@git.example.com".into(),
+                    "git-upload-pack 'org/project/app.git'".into(),
                 ],
             },
             Process {
@@ -451,7 +551,24 @@ mod tests {
             },
         ];
         let encoded = encode_client_info(&chain);
-        assert_eq!(decode_client_info(&encoded), Some(chain));
+        assert_eq!(decode_client_info(&encoded), Some(chain.clone()));
+        assert_eq!(
+            decode_client_info_with_mark(&encoded),
+            Some((chain.clone(), None))
+        );
+
+        let with_mark = encode_client_info_with_mark(&chain, &Mark::Present("🐢 🍌 🔑".into()));
+        assert_eq!(
+            decode_client_info_with_mark(&with_mark),
+            Some((chain.clone(), Some(Mark::Present("🐢 🍌 🔑".into()))))
+        );
+
+        let missing = encode_client_info_with_mark(&chain, &Mark::Missing);
+        assert_eq!(
+            decode_client_info_with_mark(&missing),
+            Some((chain, Some(Mark::Missing)))
+        );
+
         assert_eq!(decode_client_info(&[]), None);
         assert_eq!(decode_client_info(&[0, 0, 0, 0]), None);
     }
