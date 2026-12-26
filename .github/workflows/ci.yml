@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # The same toolchain as in the Dockerfile, so lints and the build agree.
+  RUST_VERSION: "1.99"
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # PC/SC headers for the build; OpenSSH for the tests that log in to a
+      # throwaway sshd; a software Vulkan driver for the dialog tests.
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libpcsclite-dev openssh-client openssh-server \
+            mesa-vulkan-drivers
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --component clippy --component rustfmt
+          rustup default "$RUST_VERSION"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+  build:
+    name: Build the portable binary
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # The Dockerfile builds against glibc 2.17 with libpcsclite linked in
+      # and fails if the result asks for anything newer.
+      - name: Build in Docker
+        run: docker build --output type=local,dest=out .
+
+      - name: Check and name the binary
+        run: |
+          out/yubihelper --version
+          mkdir dist-bin
+          cp out/yubihelper dist-bin/yubihelper-x86_64-linux
+          cd dist-bin
+          sha256sum yubihelper-x86_64-linux | tee yubihelper-x86_64-linux.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: yubihelper-x86_64-linux
+          path: dist-bin/
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: yubihelper-x86_64-linux
+          path: dist-bin
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          chmod +x dist-bin/yubihelper-x86_64-linux
+          gh release create "$TAG" dist-bin/* \
+            --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
