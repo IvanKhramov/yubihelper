@@ -159,6 +159,14 @@ fn background_agent_starts_reports_pid_and_stops() {
         .and_then(|pid| pid.parse().ok())
         .unwrap_or_else(|| panic!("no agent pid in {stdout:?}"));
 
+    struct StopOnDrop(u32);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            let _ = yubihelper::daemon::terminate(self.0);
+        }
+    }
+    let _guard = StopOnDrop(pid);
+
     // Starting a second time returns the same running agent.
     let second = Command::new(BIN)
         .arg("--config")

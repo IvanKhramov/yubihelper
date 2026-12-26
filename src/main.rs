@@ -479,10 +479,20 @@ fn spawn_background_windows_agent(
     path: &Path,
     life: Option<PinLife>,
 ) -> anyhow::Result<u32> {
-    use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::process::{Command as Process, Stdio};
-    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    if let Some(Err(e)) = agent::running(path) {
+        anyhow::bail!("another agent is listening on {}: {e}", path.display());
+    }
 
     let exe = std::env::current_exe().context("locating yubihelper executable")?;
     let mut command = Process::new(exe);
@@ -499,13 +509,55 @@ fn spawn_background_windows_agent(
         };
         command.args(["-t", &text]);
     }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .context("starting the background agent")?;
+
+    // Temporarily clear `HANDLE_FLAG_INHERIT` on this process's standard
+    // handles so the background daemon does not keep the caller's piped
+    // stdout/stderr open after we exit (e.g. `yubihelper agent | iex`).
+    struct UninheritStdHandles(Vec<(HANDLE, u32)>);
+    impl UninheritStdHandles {
+        fn clear() -> Self {
+            let mut saved = Vec::new();
+            for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                // SAFETY: `GetStdHandle` / `GetHandleInformation` / `SetHandleInformation`
+                // operate on standard handles owned by this process.
+                unsafe {
+                    let handle = GetStdHandle(which);
+                    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                        continue;
+                    }
+                    let mut flags = 0u32;
+                    if GetHandleInformation(handle, &raw mut flags) != 0
+                        && (flags & HANDLE_FLAG_INHERIT) != 0
+                        && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0
+                    {
+                        saved.push((handle, flags & HANDLE_FLAG_INHERIT));
+                    }
+                }
+            }
+            Self(saved)
+        }
+    }
+    impl Drop for UninheritStdHandles {
+        fn drop(&mut self) {
+            for &(handle, flags) in &self.0 {
+                // SAFETY: restores the exact inherit bit saved above.
+                unsafe {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags);
+                }
+            }
+        }
+    }
+
+    let mut child = {
+        let _guard = UninheritStdHandles::clear();
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .context("starting the background agent")?
+    };
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
@@ -513,15 +565,7 @@ fn spawn_background_windows_agent(
             return Ok(pid);
         }
         if let Some(status) = child.try_wait().context("checking the background agent")? {
-            let mut stderr = String::new();
-            if let Some(mut err) = child.stderr.take() {
-                let _ = err.read_to_string(&mut stderr);
-            }
-            let detail = stderr.trim();
-            if detail.is_empty() {
-                anyhow::bail!("background agent exited with {status}");
-            }
-            anyhow::bail!("{detail}");
+            anyhow::bail!("background agent exited with {status}");
         }
         std::thread::sleep(Duration::from_millis(25));
     }
