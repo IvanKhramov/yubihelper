@@ -32,12 +32,36 @@ pub struct Config {
     pub policy: PolicyConfig,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DenyGitOp {
+    Fetch,
+    Push,
+}
+
+/// Rule that refuses repetitive background requests before touching the key.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DenyRule {
+    /// Calling application name (case-insensitive, e.g. `"t3"` or `"code"`).
+    pub caller: Option<String>,
+    /// Git operation (`"fetch"` or `"push"`).
+    pub git: Option<DenyGitOp>,
+    /// Repository glob pattern (e.g. `"team/*"` or `"*/krr.git"`).
+    pub repo: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyConfig {
     /// Requests that are refused rather than signed with a warning in the
     /// dialog: "no-dialog", "unknown-data", "host-mismatch".
     pub refuse: Vec<Refuse>,
+    /// When true, only PIV slots with hardware `touch=always` are offered and signed.
+    pub require_touch_always: bool,
+    /// Rules that silently refuse matching background Git requests before
+    /// prompting for PIN or touching the key.
+    pub deny: Vec<DenyRule>,
 }
 
 impl Default for PolicyConfig {
@@ -46,6 +70,8 @@ impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
             refuse: vec![Refuse::NoDialog],
+            require_touch_always: false,
+            deny: Vec::new(),
         }
     }
 }
@@ -260,6 +286,24 @@ mod tests {
 
         assert!(toml::from_str::<Config>("[policy]\nrefuse = [\"everything\"]\n").is_err());
         assert!(toml::from_str::<Config>("[policy]\nallow = []\n").is_err());
+
+        let config: Config = toml::from_str(
+            r#"
+            [policy]
+            require_touch_always = true
+
+            [[policy.deny]]
+            caller = "t3"
+            git = "fetch"
+            repo = "team/*"
+            "#,
+        )
+        .unwrap();
+        assert!(config.policy.require_touch_always);
+        assert_eq!(config.policy.deny.len(), 1);
+        assert_eq!(config.policy.deny[0].caller.as_deref(), Some("t3"));
+        assert_eq!(config.policy.deny[0].git, Some(DenyGitOp::Fetch));
+        assert_eq!(config.policy.deny[0].repo.as_deref(), Some("team/*"));
     }
 
     #[test]

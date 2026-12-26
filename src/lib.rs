@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod config;
 pub mod daemon;
+pub mod doctor;
 pub mod i18n;
 pub mod pin;
 pub mod platform;

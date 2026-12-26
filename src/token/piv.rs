@@ -389,7 +389,8 @@ pub fn read_slots(yubikey: &mut YubiKey, slots: &[SlotId]) -> Vec<SlotKey> {
         let touch = match policy.map(|(_, touch)| touch) {
             Some(PivTouchPolicy::Never) => TouchPolicy::Never,
             Some(PivTouchPolicy::Always) => TouchPolicy::Always,
-            _ => TouchPolicy::Unknown,
+            Some(PivTouchPolicy::Cached) => TouchPolicy::Cached,
+            Some(PivTouchPolicy::Default) | None => TouchPolicy::Unknown,
         };
         log::info!(
             "PIV slot {}: {} {}, touch {touch:?}",

@@ -135,13 +135,14 @@ pub struct Texts {
     pub pin_empty: &'static str,
     pub pin_hint: &'static str,
     pub cancel: &'static str,
+    pub mute_15m: &'static str,
     pub close: &'static str,
     pub submit: &'static str,
 }
 
 impl Texts {
     /// All of them, for checks that go over every text.
-    pub fn all(&self) -> [&'static str; 34] {
+    pub fn all(&self) -> [&'static str; 35] {
         [
             self.title_touch,
             self.title_pin,
@@ -175,6 +176,7 @@ impl Texts {
             self.pin_empty,
             self.pin_hint,
             self.cancel,
+            self.mute_15m,
             self.close,
             self.submit,
         ]
@@ -214,6 +216,7 @@ static EN: Texts = Texts {
     pin_empty: "The PIN cannot be empty",
     pin_hint: "PIN: 6 to 8 characters",
     cancel: "Cancel",
+    mute_15m: "Mute 15m",
     close: "Close",
     submit: "OK",
 };
@@ -251,6 +254,7 @@ static RU: Texts = Texts {
     pin_empty: "PIN не может быть пустым",
     pin_hint: "PIN: от 6 до 8 символов",
     cancel: "Отмена",
+    mute_15m: "Заглушить 15м",
     close: "Закрыть",
     submit: "OK",
 };
@@ -288,6 +292,7 @@ static FI: Texts = Texts {
     pin_empty: "PIN-koodi ei voi olla tyhjä",
     pin_hint: "PIN: 6-8 merkkiä",
     cancel: "Peruuta",
+    mute_15m: "Vaimenna 15m",
     close: "Sulje",
     submit: "OK",
 };

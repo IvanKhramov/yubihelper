@@ -77,6 +77,8 @@ pub struct View {
 #[derive(PartialEq, Eq)]
 pub enum Outcome {
     Cancelled,
+    /// User asked to mute repetitive background reads from this caller for 15 minutes.
+    Snoozed,
     Pin(Zeroizing<String>),
 }
 
@@ -85,6 +87,7 @@ impl std::fmt::Debug for Outcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Cancelled => "Cancelled",
+            Self::Snoozed => "Snoozed",
             Self::Pin(_) => "Pin(..)",
         })
     }
@@ -170,7 +173,9 @@ struct Summary {
     heading: String,
     timeout_secs: Option<u64>,
     target: Option<String>,
+    cert: Option<String>,
     git: Option<GitContext>,
+    snooze_allowed: bool,
     warnings: Vec<String>,
     meta: Option<String>,
     fallback: Vec<String>,
@@ -182,6 +187,7 @@ impl Summary {
         let raw_heading = lines.next().unwrap_or_default().trim();
         let mut timeout: Option<(u64, &'static str)> = None;
         let mut target: Option<String> = None;
+        let mut cert: Option<String> = None;
         let mut raw_who: Option<String> = None;
         let mut parents: Vec<String> = Vec::new();
         let mut key: Option<String> = None;
@@ -199,6 +205,13 @@ impl Summary {
             }
             if let Some(parsed) = extract_timeout(trimmed) {
                 timeout = Some(parsed);
+                continue;
+            }
+            if let Some(val) = trimmed.strip_prefix("Cert:") {
+                let value = val.trim();
+                if !value.is_empty() {
+                    cert = Some(value.to_owned());
+                }
                 continue;
             }
             if let Some(val) = strip_label(trimmed, |t| [t.where_to, t.what]) {
@@ -243,6 +256,12 @@ impl Summary {
         }
 
         let git = raw_who.as_deref().and_then(extract_git_context);
+        let snooze_allowed = view.kind == Kind::Touch
+            && git.as_ref().is_some_and(|g| !g.is_push)
+            && parents
+                .iter()
+                .map(|p| short_process(p))
+                .any(|name| !name.starts_with("git"));
         let who = raw_who
             .as_deref()
             .map(|who| compact_caller(who, &parents, git.is_some()));
@@ -263,7 +282,9 @@ impl Summary {
             heading,
             timeout_secs: timeout.map(|(secs, _)| secs),
             target,
+            cert,
             git,
+            snooze_allowed,
             warnings,
             meta,
             fallback,
@@ -524,6 +545,17 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
                 if cancel.clicked() {
                     state.outcome = Some(Outcome::Cancelled);
                 }
+                if summary.snooze_allowed {
+                    let mute = ui.add(
+                        egui::Button::new(
+                            RichText::new(texts.mute_15m).size(14.0).color(TEXT_MUTED),
+                        )
+                        .min_size(Vec2::new(96.0, 30.0)),
+                    );
+                    if mute.clicked() {
+                        state.outcome = Some(Outcome::Snoozed);
+                    }
+                }
             });
         });
     let text = egui::CentralPanel::default()
@@ -671,6 +703,15 @@ fn text_block(ui: &mut egui::Ui, view: &View, summary: &Summary) {
             TARGET_OK
         };
         ui.label(RichText::new(target).size(26.0).strong().color(color));
+    }
+    if let Some(cert) = &summary.cert {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("cert: {cert}"))
+                .size(15.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
     }
     if let Some(git) = &summary.git {
         ui.add_space(6.0);
@@ -866,7 +907,10 @@ pub fn run(title: &str, view: View) -> Result<Outcome, String> {
             .with_resizable(false)
             // The dialog draws its own title bar, see `title_bar`.
             .with_decorations(false)
-            .with_always_on_top(),
+            .with_always_on_top()
+            // Do not steal keyboard focus for touch-only notifications; PIN
+            // entry stays active so the user can type immediately.
+            .with_active(view.kind == Kind::Pin),
         ..Default::default()
     };
     let app = App {

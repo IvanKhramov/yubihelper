@@ -78,6 +78,11 @@ impl HostKeys {
         }
     }
 
+    /// Total number of parsed host, authority and revoked entries.
+    pub fn entry_count(&self) -> usize {
+        self.entries.len() + self.authorities.len() + self.revoked.len()
+    }
+
     /// Whether `known_hosts` trusts this key to sign host certificates.
     pub fn is_authority(&self, key: &KeyData) -> bool {
         self.authorities
@@ -164,7 +169,7 @@ fn covers(patterns: &HostPatterns, name: &str) -> bool {
     }
 }
 
-fn wildcard_matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn wildcard_matches(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     // Where to resume when the text stops fitting: after the last `*`,

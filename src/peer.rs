@@ -130,6 +130,101 @@ fn is_session_root(name: &str) -> bool {
         || name.eq_ignore_ascii_case("System")
 }
 
+/// Direction of a Git-over-SSH operation inferred from the local client command.
+///
+/// Advisory only: safe to use for denying repetitive background reads, never
+/// for authorizing signatures without a physical touch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitOp {
+    Fetch,
+    Push,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitRequest {
+    pub op: GitOp,
+    pub repo: String,
+    /// Calling application above `git` and `ssh` (lowercased executable name, e.g. `t3`, `code`).
+    pub caller: Option<String>,
+}
+
+/// Extracts Git repository and read/write direction from a process chain.
+///
+/// If the `ssh` command says `git-upload-pack` (read) but the parent `git`
+/// command says `push` (write), classifies it conservatively as `Push`.
+pub fn git_request(chain: &[Process]) -> Option<GitRequest> {
+    let ssh = chain.first()?;
+    let cmd = ssh.display();
+    let (mut op, repo) = if let Some((_, rest)) = cmd.split_once("git-receive-pack ") {
+        (GitOp::Push, extract_git_repo(rest)?)
+    } else if let Some((_, rest)) = cmd.split_once("git-upload-pack ") {
+        (GitOp::Fetch, extract_git_repo(rest)?)
+    } else {
+        return None;
+    };
+
+    // Cross-check the parent `git` command for any write subcommand.
+    for parent in chain.iter().skip(1) {
+        let base = basename(&parent.name);
+        if base.eq_ignore_ascii_case("git") || base.eq_ignore_ascii_case("git.exe") {
+            if let Some(sub) = git_subcommand(&parent.cmdline)
+                && sub.eq_ignore_ascii_case("push")
+            {
+                op = GitOp::Push;
+            }
+            break;
+        }
+    }
+
+    let caller = chain
+        .iter()
+        .skip(1)
+        .map(|p| basename(&p.name))
+        .find(|name| {
+            !name.is_empty()
+                && !name.eq_ignore_ascii_case("git")
+                && !name.eq_ignore_ascii_case("git.exe")
+                && !name.eq_ignore_ascii_case("ssh")
+                && !name.eq_ignore_ascii_case("ssh.exe")
+                && !name.eq_ignore_ascii_case("sh")
+                && !name.eq_ignore_ascii_case("wslservice.exe")
+        })
+        .map(str::to_ascii_lowercase);
+
+    Some(GitRequest { op, repo, caller })
+}
+
+fn extract_git_repo(rest: &str) -> Option<String> {
+    let repo = rest
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c| matches!(c, '\'' | '"' | '/'));
+    (!repo.is_empty()).then(|| repo.to_owned())
+}
+
+fn basename(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
+fn git_subcommand(cmdline: &[String]) -> Option<&str> {
+    let mut skip_next = false;
+    for arg in cmdline.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(arg.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +276,51 @@ mod tests {
     #[test]
     fn missing_process_gives_an_empty_chain() {
         assert!(process_chain(u32::MAX - 1).is_empty());
+    }
+
+    #[test]
+    fn git_request_distinguishes_fetch_push_and_contradictions() {
+        let fetch_chain = vec![
+            Process {
+                pid: 3,
+                name: "ssh".into(),
+                cmdline: vec![
+                    "/usr/bin/ssh".into(),
+                    "git@git.example.com".into(),
+                    "git-upload-pack 'team/demo/repo.git'".into(),
+                ],
+            },
+            Process {
+                pid: 2,
+                name: "git".into(),
+                cmdline: vec![
+                    "git".into(),
+                    "--git-dir".into(),
+                    "/tmp/repo/.git".into(),
+                    "ls-remote".into(),
+                ],
+            },
+            Process {
+                pid: 1,
+                name: "t3".into(),
+                cmdline: vec!["/opt/t3".into(), "__process-launcher".into()],
+            },
+        ];
+        assert_eq!(
+            git_request(&fetch_chain),
+            Some(GitRequest {
+                op: GitOp::Fetch,
+                repo: "team/demo/repo.git".into(),
+                caller: Some("t3".into()),
+            })
+        );
+
+        let mut contradicted = fetch_chain.clone();
+        contradicted[1].cmdline = vec!["git".into(), "push".into()];
+        assert_eq!(git_request(&contradicted).unwrap().op, GitOp::Push);
+
+        let mut push_chain = fetch_chain;
+        push_chain[0].cmdline[2] = "git-receive-pack 'team/demo/repo.git'".into();
+        assert_eq!(git_request(&push_chain).unwrap().op, GitOp::Push);
     }
 }

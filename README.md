@@ -27,8 +27,13 @@ malware, a touch cannot.
 - **Starts like `ssh-agent`.** `eval $(yubihelper agent)`, the options you
   know (`-a`, `-D`, `-k`, `-t`), and starting it twice is harmless.
 - **Careful with the PIN.** It goes only to the key it was typed for, is
-  wiped from memory after eight hours, and the agent refuses to sign when it
-  could not show you the dialog.
+  wiped from memory after eight hours (and immediately on Windows screen lock,
+  disconnect, or suspend), and the agent refuses to sign when it could not show
+  you the dialog.
+- **Tames noisy IDE / background Git polls.** Silence repetitive background
+  `git fetch` / `ls-remote` calls with `[[policy.deny]]` rules or click
+  "Mute 15m" in the touch dialog, without ever weakening physical touch
+  approval for `git push` or SSH logins.
 
 Your keys stay where they are: the same PIV slots, the same public keys on
 the servers.
@@ -80,17 +85,19 @@ support (WinSCard) is built into Windows.
 
 The Windows agent listens on the named pipe `\\.\pipe\yubihelper-agent`
 (accessible only to your user and LocalSystem) and shows the touch/PIN dialog
-natively on your Windows desktop. To share it with **WSL2** without
-`usbipd-win` (so the YubiKey stays available to Windows browsers for FIDO2 /
-Passkeys), bridge the pipe with `npiperelay.exe` and `socat` — see
+natively on your Windows desktop without stealing keyboard focus on touch
+prompts. To share it with **WSL2** without `usbipd-win` (so the YubiKey stays
+available to Windows browsers for FIDO2 / Passkeys) while keeping the real WSL
+process chain and Git repository visible in the dialog, bridge the pipe with
+`yubihelper bridge` and `npiperelay.exe` — see
 [USAGE.md](USAGE.md#windows-and-wsl2).
 
 ## Set up
 
-**1. Check that the key is seen.** This prints the public keys, in the form
-`authorized_keys` takes:
+**1. Check that the key and configuration are healthy.**
 
 ```sh
+yubihelper doctor
 yubihelper keys
 ```
 

@@ -232,6 +232,115 @@ pub fn parent_is_alive(parent: Option<ProcessId>) -> bool {
     }
 }
 
+/// Whether automatic PIN wipe on OS screen lock/suspend is active on this OS.
+pub const SESSION_LOCK_SUPPORTED: bool = cfg!(windows);
+
+/// Starts a background watcher that invokes `on_lock` when the OS session is
+/// locked, disconnected, or suspended.
+pub fn watch_session_lock(on_lock: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    #[cfg(windows)]
+    windows_session_watch::start(on_lock);
+    #[cfg(not(windows))]
+    let _ = on_lock;
+}
+
+#[cfg(windows)]
+mod windows_session_watch {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::{Arc, OnceLock};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
+        PBT_APMSUSPEND, RegisterClassW, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
+        WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    };
+
+    static CALLBACK: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+    unsafe extern "system" fn wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let should_lock = match msg {
+            WM_WTSSESSION_CHANGE => matches!(
+                wparam as u32,
+                WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT
+            ),
+            WM_POWERBROADCAST => wparam as u32 == PBT_APMSUSPEND,
+            _ => false,
+        };
+        if should_lock && let Some(cb) = CALLBACK.get() {
+            cb();
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    pub fn start(on_lock: Arc<dyn Fn() + Send + Sync>) {
+        if CALLBACK.set(on_lock).is_err() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("session-watch".into())
+            .spawn(|| {
+                let class_name: Vec<u16> = OsStr::new("YubihelperSessionWatch")
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                // SAFETY: creates a private message-only window for this thread
+                // and registers for WTS session notifications.
+                unsafe {
+                    let hinstance = GetModuleHandleW(std::ptr::null());
+                    let wc = WNDCLASSW {
+                        style: 0,
+                        lpfnWndProc: Some(wndproc),
+                        cbClsExtra: 0,
+                        cbWndExtra: 0,
+                        hInstance: hinstance,
+                        hIcon: std::ptr::null_mut(),
+                        hCursor: std::ptr::null_mut(),
+                        hbrBackground: std::ptr::null_mut(),
+                        lpszMenuName: std::ptr::null(),
+                        lpszClassName: class_name.as_ptr(),
+                    };
+                    RegisterClassW(&raw const wc);
+                    let hwnd = CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        class_name.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        std::ptr::null_mut(),
+                        hinstance,
+                        std::ptr::null(),
+                    );
+                    if hwnd.is_null() {
+                        log::warn!("session lock watcher: failed to create message window");
+                        return;
+                    }
+                    if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
+                        log::warn!("session lock watcher: WTSRegisterSessionNotification failed");
+                    }
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        DispatchMessageW(&raw const msg);
+                    }
+                }
+            });
+    }
+}
+
 /// Prevents a spawned helper command from flashing a console window on Windows.
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;

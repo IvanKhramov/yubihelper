@@ -15,6 +15,7 @@ use ssh_key::{PrivateKey, Signature};
 use tempfile::TempDir;
 use tokio::process::Command;
 use yubihelper::agent::{self, Agent, Refuse, Settings};
+use yubihelper::config::{DenyGitOp, DenyRule};
 use yubihelper::i18n::Lang;
 use yubihelper::pin::PinEntry;
 use yubihelper::prompt::Dialog;
@@ -210,6 +211,8 @@ impl Harness {
         let certificates = certificate_names.into_iter().map(&path).collect();
         let settings = Settings {
             refuse,
+            require_touch_always: false,
+            deny: Vec::new(),
             dialog: Dialog::new(vec![path("dialog").to_string_lossy().into_owned()])
                 .filter(|_| with_dialog),
             pin: PinEntry::Program(vec![path("pin-dialog").to_string_lossy().into_owned()]),
@@ -1933,6 +1936,296 @@ async fn login_with_user_certificate_via_certificate_file_succeeds() {
         "{}",
         dialogs[0].1
     );
+    assert!(
+        dialogs[0].1.contains(&format!("Cert: {user} (")),
+        "dialog should show user certificate principal and TTL: {}",
+        dialogs[0].1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_user_certificate_is_refused_before_showing_dialog() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let Some((server, ca)) = start_user_ca_server(&harness).await else {
+        return;
+    };
+    let user = current_user();
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-s"])
+        .arg(&ca)
+        .args(["-I", "expired-user", "-n", &user, "-V", "20200101:20200102"])
+        .arg(harness.path("key.pub")))
+    .await
+    .expect("issuing expired certificate");
+
+    let port = server.port.to_string();
+    let result = run(harness.command("ssh").args([
+        "-F",
+        "ssh_config",
+        "-o",
+        &format!("CertificateFile={}", harness.path("key-cert.pub").display()),
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        &format!("IdentityFile={}", harness.path("key.pub").display()),
+        "-p",
+        &port,
+        "localhost",
+        "true",
+    ]))
+    .await;
+    assert!(result.is_err(), "expired cert login must fail");
+    assert!(
+        harness.dialogs().is_empty(),
+        "expired cert must be refused before showing touch dialog: {:?}",
+        harness.dialogs()
+    );
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn require_touch_always_hides_non_always_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", KEY_COMMENT, "-f"])
+        .arg(path("key")))
+    .await
+    .unwrap();
+    let token = Arc::new(SoftToken {
+        key: PrivateKey::read_openssh_file(&path("key")).unwrap(),
+        touch: TouchPolicy::Cached,
+        pin_wait: Duration::ZERO,
+        touch_wait: Duration::ZERO,
+        never_touched: AtomicBool::new(false),
+        asks_for_pin: AtomicBool::new(false),
+        pins: std::sync::Mutex::new(Vec::new()),
+        busy: AtomicBool::new(false),
+        overlaps: AtomicUsize::new(0),
+        signatures: AtomicUsize::new(0),
+    });
+    std::fs::remove_file(path("key")).unwrap();
+    let socket = path("agent.sock");
+    let listener = agent::bind(&socket).unwrap();
+    let settings = Settings {
+        refuse: Vec::new(),
+        require_touch_always: true,
+        deny: Vec::new(),
+        dialog: None,
+        pin: PinEntry::builtin(),
+        touch_delay: Duration::ZERO,
+        known_hosts: Vec::new(),
+        ssh_configs: Vec::new(),
+        certificates: Vec::new(),
+        resolve_with_ssh: false,
+        lang: Lang::En,
+    };
+    tokio::spawn(Agent::new(token.clone(), settings).serve(listener));
+
+    let out = Command::new("ssh-add")
+        .arg("-L")
+        .env("SSH_AUTH_SOCK", &socket)
+        .output()
+        .await
+        .unwrap();
+    assert!(!out.status.success(), "cached key must be hidden");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        "no keys listed when require_touch_always hides Cached slot"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn static_deny_rule_and_snooze_block_background_git_fetch() {
+    use ssh_agent_lib::proto::{Extension, PublicCredential, Request, Response, SignRequest};
+    use ssh_agent_lib::ssh_encoding::{Decode, Encode};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    fn roundtrip(stream: &mut StdUnixStream, req: &Request) -> Response {
+        let mut payload = Vec::new();
+        req.encode(&mut payload).unwrap();
+        stream
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&payload).unwrap();
+        stream.flush().unwrap();
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).unwrap();
+        let mut reply = vec![0u8; u32::from_be_bytes(len) as usize];
+        stream.read_exact(&mut reply).unwrap();
+        Response::decode(&mut reply.as_slice()).unwrap()
+    }
+
+    fn fake_userauth_data(pub_key: &KeyData) -> Vec<u8> {
+        let mut out = Vec::new();
+        b"session-id".as_slice().encode(&mut out).unwrap();
+        50u8.encode(&mut out).unwrap();
+        "git".encode(&mut out).unwrap();
+        "ssh-connection".encode(&mut out).unwrap();
+        "publickey".encode(&mut out).unwrap();
+        1u8.encode(&mut out).unwrap();
+        "ssh-ed25519".encode(&mut out).unwrap();
+        let mut key_blob = Vec::new();
+        pub_key.encode(&mut key_blob).unwrap();
+        key_blob.encode(&mut out).unwrap();
+        out
+    }
+
+    fn encode_chain(ssh_cmd: &str, parent: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        2u32.encode(&mut out).unwrap();
+        // ssh process
+        100u32.encode(&mut out).unwrap();
+        "ssh".encode(&mut out).unwrap();
+        let words: Vec<&str> = ssh_cmd.split_whitespace().collect();
+        (words.len() as u32).encode(&mut out).unwrap();
+        for w in words {
+            w.encode(&mut out).unwrap();
+        }
+        // parent app process
+        50u32.encode(&mut out).unwrap();
+        parent.encode(&mut out).unwrap();
+        1u32.encode(&mut out).unwrap();
+        parent.encode(&mut out).unwrap();
+        out
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", KEY_COMMENT, "-f"])
+        .arg(path("key")))
+    .await
+    .unwrap();
+    let key = PrivateKey::read_openssh_file(&path("key")).unwrap();
+    let pub_key = key.public_key().key_data().clone();
+    std::fs::remove_file(path("key")).unwrap();
+
+    let token = Arc::new(SoftToken {
+        key,
+        touch: TouchPolicy::Always,
+        pin_wait: Duration::ZERO,
+        touch_wait: Duration::from_millis(500),
+        never_touched: AtomicBool::new(false),
+        asks_for_pin: AtomicBool::new(false),
+        pins: std::sync::Mutex::new(Vec::new()),
+        busy: AtomicBool::new(false),
+        overlaps: AtomicUsize::new(0),
+        signatures: AtomicUsize::new(0),
+    });
+
+    // Dialog returns EXIT_SNOOZE (2) and records each launch in `snooze-shown.<pid>`.
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$YKH_TEXT\" > '{}/shown.'$$\nexit 2\n",
+        dir.path().display()
+    );
+    std::fs::write(path("dialog"), script).unwrap();
+    std::fs::set_permissions(path("dialog"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let socket = path("agent.sock");
+    let listener = agent::bind(&socket).unwrap();
+    let settings = Settings {
+        refuse: Vec::new(),
+        require_touch_always: false,
+        deny: vec![DenyRule {
+            caller: Some("blocked-ide".to_owned()),
+            git: Some(DenyGitOp::Fetch),
+            repo: Some("org/*".to_owned()),
+        }],
+        dialog: Dialog::new(vec![path("dialog").to_string_lossy().into_owned()]),
+        pin: PinEntry::builtin(),
+        touch_delay: Duration::ZERO,
+        known_hosts: Vec::new(),
+        ssh_configs: Vec::new(),
+        certificates: Vec::new(),
+        resolve_with_ssh: false,
+        lang: Lang::En,
+    };
+    tokio::spawn(Agent::new(token.clone(), settings).serve(listener));
+
+    let socket_clone = socket.clone();
+    let pub_key_clone = pub_key.clone();
+    let dir_path = dir.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let count_dialogs = || {
+            std::fs::read_dir(&dir_path)
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .ok()
+                        .and_then(|e| e.file_name().into_string().ok())
+                        .is_some_and(|n| n.starts_with("shown."))
+                })
+                .count()
+        };
+
+        // 1. Static deny rule blocks `blocked-ide` fetch with zero dialogs.
+        let mut s = StdUnixStream::connect(&socket_clone).unwrap();
+        assert!(matches!(
+            roundtrip(
+                &mut s,
+                &Request::Extension(Extension {
+                    name: yubihelper::tags::CLIENT_INFO_EXTENSION.to_owned(),
+                    details: encode_chain(
+                        "ssh git@git.example.com git-upload-pack 'org/app.git'",
+                        "blocked-ide"
+                    )
+                    .into(),
+                })
+            ),
+            Response::Success
+        ));
+        let sign = Request::SignRequest(SignRequest {
+            credential: PublicCredential::Key(pub_key_clone.clone()),
+            data: fake_userauth_data(&pub_key_clone),
+            flags: 0,
+        });
+        assert!(matches!(roundtrip(&mut s, &sign), Response::Failure));
+        assert_eq!(count_dialogs(), 0, "denied fetch must not show dialog");
+
+        // 2. First fetch from `other-ide` shows dialog, which returns EXIT_SNOOZE (2).
+        let mut s2 = StdUnixStream::connect(&socket_clone).unwrap();
+        assert!(matches!(
+            roundtrip(
+                &mut s2,
+                &Request::Extension(Extension {
+                    name: yubihelper::tags::CLIENT_INFO_EXTENSION.to_owned(),
+                    details: encode_chain(
+                        "ssh git@git.example.com git-upload-pack 'org/app.git'",
+                        "other-ide"
+                    )
+                    .into(),
+                })
+            ),
+            Response::Success
+        ));
+        assert!(matches!(roundtrip(&mut s2, &sign), Response::Failure));
+        assert_eq!(count_dialogs(), 1, "first fetch showed dialog and snoozed");
+
+        // 3. Second fetch from `other-ide` is snoozed silently with no new dialog.
+        assert!(matches!(roundtrip(&mut s2, &sign), Response::Failure));
+        assert_eq!(
+            count_dialogs(),
+            1,
+            "snoozed caller must not show dialog again"
+        );
+
+        // 4. `ssh-add -D` clears snoozes, so the next fetch shows the dialog again.
+        assert!(matches!(
+            roundtrip(&mut s2, &Request::RemoveAllIdentities),
+            Response::Success
+        ));
+        assert!(matches!(roundtrip(&mut s2, &sign), Response::Failure));
+        assert_eq!(count_dialogs(), 2, "RemoveAllIdentities must clear snoozes");
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

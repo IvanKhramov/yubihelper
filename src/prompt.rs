@@ -9,12 +9,23 @@ use crate::i18n::{Lang, fill};
 use crate::peer::Process;
 use crate::tags::Mark;
 
+/// Summary of the OpenSSH user certificate used for a signature, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertDetails {
+    pub principals: Vec<String>,
+    /// Remaining lifetime at the moment the dialog is rendered; `None` for
+    /// valid-forever certificates.
+    pub remaining: Option<Duration>,
+}
+
 /// Everything the user needs to decide whether to touch the key.
 #[derive(Clone, Debug)]
 pub struct Details {
     /// Human readable name of the key.
     pub key: String,
     pub key_fingerprint: String,
+    /// User certificate being used, if any.
+    pub cert: Option<CertDetails>,
     /// The client process followed by its ancestors.
     pub chain: Vec<Process>,
     pub target: Target,
@@ -350,11 +361,45 @@ fn facts(details: &Details) -> Vec<String> {
         lines.push(warning(texts.forwarded.to_string()));
     }
 
+    if let Some(cert) = &details.cert {
+        let principals = if cert.principals.is_empty() {
+            "<any>".to_owned()
+        } else {
+            untrusted(&cert.principals.join(", "), MAX_NAME_LEN)
+        };
+        let ttl = match cert.remaining {
+            Some(rem) => format!(" ({})", format_ttl(rem)),
+            None => String::new(),
+        };
+        lines.push(format!("Cert:  {principals}{ttl}"));
+    }
+
     lines.push(format!(
         "{}{} ({})",
         texts.key, details.key, details.key_fingerprint
     ));
     lines
+}
+
+fn format_ttl(duration: Duration) -> String {
+    let mins = duration.as_secs() / 60;
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if hours >= 24 {
+        let days = hours / 24;
+        let rem_hours = hours % 24;
+        if rem_hours > 0 {
+            format!("{days}d {rem_hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        format!("{hours}h {rem_mins:02}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{}s", duration.as_secs())
+    }
 }
 
 /// Program that shows the touch dialog: the built-in one or the user's own.
@@ -412,6 +457,7 @@ mod tests {
         Details {
             key: "YubiKey #1 PIV 9a".into(),
             key_fingerprint: "SHA256:key".into(),
+            cert: None,
             chain: vec![process(20, "ssh db"), process(10, "bash")],
             target,
             forwarded: false,

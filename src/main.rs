@@ -19,6 +19,7 @@ use yubihelper::config::{Config, PinDialog};
 #[cfg(unix)]
 use yubihelper::daemon::Fork;
 use yubihelper::daemon::{self, Shell};
+use yubihelper::doctor;
 use yubihelper::i18n::Lang;
 use yubihelper::pin::{self, PinCache, PinEntry, PinLife};
 use yubihelper::platform;
@@ -46,6 +47,8 @@ enum Command {
     Agent(AgentOptions),
     /// Print the public keys found on the YubiKey in authorized_keys format.
     Keys,
+    /// Check configuration, running agent, YubiKey slots, certificates and known_hosts.
+    Doctor,
     /// Print the mark of the calling ssh; for `Match exec` in ssh_config.
     Tag {
         /// Shown after the mark, for example the host name (`%h`).
@@ -147,6 +150,7 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Agent(options) => run_agent(&config, cli.config.as_deref(), options),
         Command::Keys => print_keys(&config),
+        Command::Doctor => run_doctor(&config, cli.config.as_deref()),
         Command::Dialog { kind } => std::process::exit(show_dialog(kind)),
         Command::Tag {
             label,
@@ -195,6 +199,11 @@ fn print_keys(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn run_doctor(config: &Config, config_path: Option<&Path>) -> anyhow::Result<()> {
+    print!("{}", doctor::report(config, config_path));
+    Ok(())
+}
+
 /// Shows the dialog described by the environment and returns the exit status
 /// that tells the agent how it ended.
 fn show_dialog(kind: DialogKind) -> i32 {
@@ -238,6 +247,7 @@ fn show_dialog(kind: DialogKind) -> i32 {
             DialogKind::Touch => 0,
             DialogKind::Pin => pin::EXIT_CANCELLED,
         },
+        Ok(ui::Outcome::Snoozed) => agent::EXIT_SNOOZE,
         Err(e) => {
             eprintln!("yubihelper: the dialog could not be shown: {e}");
             FAILED
@@ -266,6 +276,8 @@ fn print_mark(socket: &Path, label: Option<&str>, always: bool) {
 fn agent_settings(config: &Config, lang: Lang) -> Settings {
     Settings {
         refuse: config.policy.refuse.clone(),
+        require_touch_always: config.policy.require_touch_always,
+        deny: config.policy.deny.clone(),
         dialog: Dialog::new(config.dialog.command.clone()),
         pin: match config.dialog.pin {
             PinDialog::Builtin => PinEntry::builtin(),
@@ -307,6 +319,8 @@ fn run_agent(
         Arc::new(token(config, options.life)?.with_language(lang)),
         agent_settings(config, lang),
     );
+    let for_lock = agent.clone();
+    platform::watch_session_lock(Arc::new(move || for_lock.lock_session()));
     // Starting twice gives the same agent: a shell profile can start it
     // without asking whether another shell already has. A foreground agent
     // is what its supervisor watches, so there a second one is an error.
@@ -499,6 +513,8 @@ fn run_agent(
         Arc::new(token(config, options.life)?.with_language(lang)),
         agent_settings(config, lang),
     );
+    let for_lock = agent.clone();
+    platform::watch_session_lock(Arc::new(move || for_lock.lock_session()));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

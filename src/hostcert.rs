@@ -37,18 +37,61 @@ pub fn is_certificate_algorithm(algorithm: &str) -> bool {
     algorithm.ends_with(CERT_SUFFIX)
 }
 
-/// Extracts the certified public key from the wire encoding of an OpenSSH user
-/// certificate. Used as a fallback when `ssh_key::Certificate` cannot decode
-/// the certificate (for example, a valid-forever certificate with
-/// `valid_before == u64::MAX`).
-pub fn user_cert_public_key(blob: &[u8]) -> Option<KeyData> {
+/// Parsed fields of an OpenSSH user certificate needed for display and
+/// pre-sign validity checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserCertInfo {
+    pub public_key: KeyData,
+    pub key_id: String,
+    pub principals: Vec<String>,
+    pub valid_after: u64,
+    pub valid_before: u64,
+}
+
+impl UserCertInfo {
+    pub fn is_valid_at(&self, now: u64) -> bool {
+        self.valid_after <= now && now < self.valid_before
+    }
+
+    /// Remaining validity at `now`, or `None` for a valid-forever certificate.
+    pub fn remaining_at(&self, now: u64) -> Option<std::time::Duration> {
+        if self.valid_before == u64::MAX {
+            None
+        } else {
+            Some(std::time::Duration::from_secs(
+                self.valid_before.saturating_sub(now),
+            ))
+        }
+    }
+
+    pub fn from_certificate(cert: &ssh_key::Certificate) -> Option<Self> {
+        (cert.cert_type() == ssh_key::certificate::CertType::User).then(|| Self {
+            public_key: cert.public_key().clone(),
+            key_id: cert.key_id().to_owned(),
+            principals: cert.valid_principals().to_vec(),
+            valid_after: cert.valid_after(),
+            valid_before: cert.valid_before(),
+        })
+    }
+}
+
+/// Parses an OpenSSH user certificate from its wire encoding, including
+/// valid-forever certificates (`valid_before == u64::MAX`).
+pub fn decode_user_cert(blob: &[u8]) -> Option<UserCertInfo> {
     let parsed = parse_certificate(blob)?;
-    (parsed.cert_type == CERT_TYPE_USER).then_some(parsed.public_key)
+    (parsed.cert_type == CERT_TYPE_USER).then_some(UserCertInfo {
+        public_key: parsed.public_key,
+        key_id: parsed.key_id,
+        principals: parsed.principals,
+        valid_after: parsed.valid_after,
+        valid_before: parsed.valid_before,
+    })
 }
 
 struct ParsedCertificate {
     public_key: KeyData,
     cert_type: u32,
+    key_id: String,
     principals: Vec<String>,
     valid_after: u64,
     valid_before: u64,
@@ -80,7 +123,8 @@ fn parse_certificate(blob: &[u8]) -> Option<ParsedCertificate> {
 
     let _serial = u64::decode(reader).ok()?;
     let cert_type = u32::decode(reader).ok()?;
-    let _key_id = Vec::<u8>::decode(reader).ok()?;
+    let key_id_bytes = Vec::<u8>::decode(reader).ok()?;
+    let key_id = String::from_utf8_lossy(&key_id_bytes).into_owned();
     let principals = {
         let packed = Vec::<u8>::decode(reader).ok()?;
         let packed = &mut &packed[..];
@@ -109,6 +153,7 @@ fn parse_certificate(blob: &[u8]) -> Option<ParsedCertificate> {
     Some(ParsedCertificate {
         public_key,
         cert_type,
+        key_id,
         principals,
         valid_after,
         valid_before,
@@ -256,14 +301,13 @@ mod tests {
     fn user_certificate_public_key_is_extracted_and_host_certificates_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let user = issue(dir.path(), "ecdsa", &[]);
-        assert_eq!(
-            user_cert_public_key(&user),
-            Some(public_key(dir.path(), "host.pub"))
-        );
+        let decoded = decode_user_cert(&user).unwrap();
+        assert_eq!(decoded.public_key, public_key(dir.path(), "host.pub"));
+        assert_eq!(decoded.principals, ["db.example.com", "db"]);
 
         let host = issue(dir.path(), "ecdsa", &["-h"]);
-        assert_eq!(user_cert_public_key(&host), None);
-        assert_eq!(user_cert_public_key(b"junk"), None);
+        assert_eq!(decode_user_cert(&host), None);
+        assert_eq!(decode_user_cert(b"junk"), None);
     }
 
     /// `ssh` refuses a host certificate that carries any critical option.

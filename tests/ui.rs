@@ -122,6 +122,53 @@ fn touch_dialog_has_no_way_to_approve() {
 }
 
 #[test]
+fn touch_dialog_offers_mute_15m_for_git_fetch_and_renders_cert() {
+    let fetch_body = "Touch the key to allow the signature.\n\
+        About 15 s to touch.\n\
+        \n\
+        Who:   /usr/bin/ssh git@git.example.com git-upload-pack 'team/app.git' (pid 101)\n\
+        \x20      ← git ls-remote origin HEAD (pid 100)\n\
+        \x20      ← ide-helper (pid 99)\n\
+        Where: git@git.example.com\n\
+        Cert:  alice (7h 45m)\n\
+        Key:   YubiKey #12345678 PIV 9a (SHA256:def)";
+    let mut harness = sized(
+        View {
+            title: "YubiKey: touch the key".to_string(),
+            kind: Kind::Touch,
+            body: fetch_body.to_string(),
+            mark: None,
+            lang: Lang::En,
+        },
+        [WIDTH, 420.0],
+    );
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("cert: alice (7h 45m)")
+            .is_some()
+    );
+    harness.get_by_label("Mute 15m").click();
+    harness.run();
+    assert_eq!(harness.state().outcome, Some(Outcome::Snoozed));
+
+    // Git push must NOT offer Mute 15m.
+    let push_body = fetch_body.replace("git-upload-pack", "git-receive-pack");
+    let mut push_harness = sized(
+        View {
+            title: "YubiKey: touch the key".to_string(),
+            kind: Kind::Touch,
+            body: push_body,
+            mark: None,
+            lang: Lang::En,
+        },
+        [WIDTH, 420.0],
+    );
+    push_harness.run();
+    assert!(push_harness.query_by_label("Mute 15m").is_none());
+}
+
+#[test]
 fn typed_pin_is_returned_on_enter() {
     let mut harness = dialog(Kind::Pin);
     type_text(&mut harness, "123456");

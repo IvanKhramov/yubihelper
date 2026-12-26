@@ -6,6 +6,7 @@ limitations. For installing see the [README](README.md).
 ## Running the agent
 
 ```sh
+yubihelper doctor           # check config, running agent, YubiKey slots, certs, known_hosts
 yubihelper keys             # public keys found on the YubiKey, for authorized_keys
 eval $(yubihelper agent)    # listens on $XDG_RUNTIME_DIR/yubihelper/agent.sock
 ```
@@ -64,7 +65,10 @@ moment is not remembered either.
 
 On Windows the agent listens on the named pipe `\\.\pipe\yubihelper-agent` by
 default (restricted by a protected DACL to the current user and LocalSystem,
-with remote SMB clients rejected).
+with remote SMB clients rejected). Locking the workstation, disconnecting the
+session, or suspending the machine immediately wipes the cached PIN and cancels
+pending requests. Touch dialogs appear above other windows without stealing
+keyboard focus (PIN dialogs still focus their input field).
 
 Start the agent in the background from PowerShell (add to `$PROFILE`, or run
 `yubihelper.exe agent` at login via Task Scheduler / Startup):
@@ -81,25 +85,36 @@ Host *
 ```
 
 To use the same Windows agent from **WSL2** while keeping the YubiKey
-available to Windows (browsers, Passkeys, Windows SSH):
+available to Windows (browsers, Passkeys, Windows SSH) and showing the real WSL
+command chain (`git <- ide`, repository name, `fetch`/`push`) in the Windows
+dialog:
 
 1. Install `npiperelay` on Windows (`winget install albertony.npiperelay` or
-   `scoop install npiperelay`) and `socat` in WSL (`sudo apt install socat`).
-2. Add the bridge to `~/.bashrc` or `~/.zshrc` in WSL:
+   `scoop install npiperelay`) and download the Linux `yubihelper` binary into
+   WSL (`~/.local/bin/yubihelper`).
+2. Run `yubihelper bridge` as a `systemd --user` service in WSL:
 
-```sh
-export SSH_AUTH_SOCK="${XDG_RUNTIME_DIR:-$HOME/.yubihelper}/yubihelper/agent.sock"
-mkdir -p "$(dirname "$SSH_AUTH_SOCK")"
-if ! ss -a | grep -q "$SSH_AUTH_SOCK"; then
-    rm -f "$SSH_AUTH_SOCK"
-    setsid socat "UNIX-LISTEN:${SSH_AUTH_SOCK},fork,mode=0600" \
-        "EXEC:npiperelay.exe -ei -s //./pipe/yubihelper-agent,nofork" >/dev/null 2>&1 &
-fi
+```ini
+# ~/.config/systemd/user/yubihelper-bridge.service
+[Unit]
+Description=yubihelper Windows named-pipe bridge
+
+[Service]
+ExecStart=%h/.local/bin/yubihelper bridge -a %h/.yubihelper/agent.sock -- /mnt/c/Users/<user>/AppData/Local/Microsoft/WinGet/Links/npiperelay.exe -ei -s //./pipe/yubihelper-agent
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target
 ```
+
+Then enable it and export `SSH_AUTH_SOCK="$HOME/.yubihelper/agent.sock"` in
+`~/.bashrc` or `~/.zshrc`.
 
 3. Add your WSL `known_hosts` (and any user certificates) to
    `%USERPROFILE%\.config\yubihelper\config.toml` so the Windows touch dialog
-   resolves host names from WSL logins too:
+   resolves host names, SSH `Host` aliases, and user certificate TTLs from WSL
+   logins too:
 
 ```toml
 certificates = [
@@ -127,6 +142,9 @@ public key lives in a PIV slot on the YubiKey:
   short-lived certificates issued by a CA (such as HashiCorp Vault) are picked
   up immediately without restarting the agent; missing, expired or unrelated
   certificates are skipped.
+- **Visible principals and TTL:** both the touch and PIN dialogs show the
+  certificate's principals and remaining lifetime (`cert: alice (7h 45m)`), and
+  expired user certificates are refused before the YubiKey blinks.
 
 ## Marks: which `ssh` is the dialog for
 
@@ -202,8 +220,22 @@ resolve_with_ssh = true  # run `ssh -G` to resolve aliases from ssh_config
 
 [policy]
 # Requests that are refused, not signed with a warning in the dialog.
-refuse = ["no-dialog"]   # default; also: "unknown-data", "host-mismatch"
+refuse = ["no-dialog"]        # default; also: "unknown-data", "host-mismatch"
+require_touch_always = false  # when true, hide and refuse PIV slots without hardware touch=always
+
+# Optional: silently refuse repetitive background Git fetches from noisy tools
+# before prompting or blinking the YubiKey (never auto-approves anything).
+[[policy.deny]]
+caller = "code"               # calling app above git/ssh (case-insensitive)
+git = "fetch"                 # "fetch" or "push"
+repo = "org/*"                # optional glob matched against the remote repo path
 ```
+
+When a background Git fetch appears in the touch dialog, you can also click
+**Mute 15m** to suppress further background fetches from that calling
+application for 15 minutes (`ssh-add -D` clears active mutes immediately).
+Static `[[policy.deny]]` rules and temporary mutes only refuse requests and
+never apply to `SSHSIG` commit signing or forwarded agent connections.
 
 What `refuse` can list:
 

@@ -8,7 +8,7 @@ use ssh_agent_lib::ssh_encoding::Decode;
 use ssh_key::Signature;
 use ssh_key::public::KeyData;
 
-use crate::hostcert::{self, HostCertificate};
+use crate::hostcert::{self, HostCertificate, UserCertInfo};
 
 const SSH_MSG_USERAUTH_REQUEST: u8 = 50;
 const SSHSIG_MAGIC: &[u8] = b"SSHSIG";
@@ -107,6 +107,8 @@ pub enum Purpose {
         session_id: Vec<u8>,
         /// Server host key, present when the client used the host-bound method.
         host_key: Option<HostKey>,
+        /// OpenSSH user certificate carried in the signed request, if any.
+        user_cert: Option<Box<UserCertInfo>>,
     },
     /// Detached signature made by `ssh-keygen -Y sign`, for example a git commit.
     SshSig { namespace: String },
@@ -138,8 +140,12 @@ fn user_auth(data: &[u8]) -> Option<Purpose> {
         return None;
     }
     let _has_signature = u8::decode(reader).ok()?;
-    let _algorithm = String::decode(reader).ok()?;
-    let _public_key = Vec::<u8>::decode(reader).ok()?;
+    let algorithm = String::decode(reader).ok()?;
+    let public_key_blob = Vec::<u8>::decode(reader).ok()?;
+    let user_cert = hostcert::is_certificate_algorithm(&algorithm)
+        .then(|| hostcert::decode_user_cert(&public_key_blob))
+        .flatten()
+        .map(Box::new);
     let host_key = if method == METHOD_HOSTBOUND {
         let blob = Vec::<u8>::decode(reader).ok()?;
         Some(HostKey::decode(&blob)?)
@@ -150,6 +156,7 @@ fn user_auth(data: &[u8]) -> Option<Purpose> {
         user,
         session_id,
         host_key,
+        user_cert,
     })
 }
 
@@ -193,6 +200,7 @@ mod tests {
                 user: "root".into(),
                 session_id: b"session-id".to_vec(),
                 host_key: None,
+                user_cert: None,
             }
         );
     }
@@ -206,6 +214,7 @@ mod tests {
                 user: "root".into(),
                 session_id: b"session-id".to_vec(),
                 host_key: Some(key),
+                user_cert: None,
             }
         );
     }

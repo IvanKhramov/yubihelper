@@ -19,7 +19,9 @@ pub enum TouchPolicy {
     Never,
     /// Every signature waits for a touch.
     Always,
-    /// Cached policy or a device that does not report it: a touch may be needed.
+    /// Hardware touch is cached for 15 seconds after a touch.
+    Cached,
+    /// Device did not report its touch policy: a touch may be needed.
     Unknown,
 }
 

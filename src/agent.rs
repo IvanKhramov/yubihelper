@@ -4,6 +4,7 @@
 //! token, shows the touch dialog and then waits for whichever comes first:
 //! the signature, the user dismissing the dialog, or the client hanging up.
 
+use std::collections::HashMap;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -29,14 +30,15 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tokio_util::sync::CancellationToken;
 
-use crate::hostcert;
-use crate::hosts::{ClientTarget, HostKeys, HostMatch, SshConfigHosts};
+use crate::config::{DenyGitOp, DenyRule};
+use crate::hostcert::{self, UserCertInfo};
+use crate::hosts::{self, ClientTarget, HostKeys, HostMatch, SshConfigHosts};
 use crate::i18n::Lang;
 use crate::locked;
-use crate::peer::{self, Process};
+use crate::peer::{self, GitOp, Process};
 use crate::pin::{Pin, PinEntry};
 use crate::platform;
-use crate::prompt::{self, Details, Dialog, Host, Target};
+use crate::prompt::{self, CertDetails, Details, Dialog, Host, Target};
 use crate::request::{self, Bind, HostIdentity, HostKey, Purpose};
 use crate::tags::{self, Marks};
 use crate::token::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
@@ -55,6 +57,21 @@ const MAX_BINDS: usize = 16;
 
 const SESSION_BIND: &str = "session-bind@openssh.com";
 const AGENTC_SIGN_REQUEST: u8 = 13;
+#[cfg(unix)]
+const AGENT_SUCCESS: u8 = 6;
+
+/// Exit status returned by `yubihelper dialog touch` when the user clicks
+/// "Mute 15m" to suppress repetitive background Git fetches from that caller.
+pub const EXIT_SNOOZE: i32 = 2;
+
+/// How long clicking "Mute 15m" suppresses background Git fetches from the
+/// same calling application.
+const SNOOZE_DURATION: Duration = Duration::from_secs(15 * 60);
+
+/// Maximum time the bridge waits for the remote agent to acknowledge the
+/// initial `client-info@yubihelper` frame before dropping the connection.
+#[cfg(unix)]
+const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Touch timeout of a YubiKey as documented by Yubico.
 const DEFAULT_TOUCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -80,6 +97,10 @@ pub enum Refuse {
 pub struct Settings {
     /// What is refused, see [`Refuse`].
     pub refuse: Vec<Refuse>,
+    /// When true, only keys whose PIV slot has `touch=always` are offered and signed.
+    pub require_touch_always: bool,
+    /// Static deny rules for repetitive background Git requests.
+    pub deny: Vec<DenyRule>,
     /// `None` disables the dialog.
     pub dialog: Option<Dialog>,
     /// How the PIN is asked for.
@@ -111,6 +132,10 @@ pub struct Agent {
     touch_timeout_ms: Arc<AtomicU64>,
     /// Marks handed out to `ssh` processes, see `tags`.
     marks: Arc<std::sync::Mutex<Marks>>,
+    /// Temporary caller-scoped mutes for repetitive background Git fetches.
+    snoozes: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    /// Cancelled when the workstation locks, disconnects, or suspends.
+    session_cancel: Arc<std::sync::Mutex<CancellationToken>>,
 }
 
 /// The agent's side of a signature in progress, on the token's thread.
@@ -170,7 +195,23 @@ impl Agent {
             signing: Arc::new(Mutex::new(())),
             touch_timeout_ms: Arc::new(AtomicU64::new(DEFAULT_TOUCH_TIMEOUT.as_millis() as u64)),
             marks: Arc::default(),
+            snoozes: Arc::default(),
+            session_cancel: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
         })
+    }
+
+    /// Drops the cached PIN and cancels every in-flight or waiting signature
+    /// request (for example when the workstation locks or suspends).
+    pub fn lock_session(&self) {
+        let old = {
+            let mut guard = locked(&self.session_cancel);
+            std::mem::replace(&mut *guard, CancellationToken::new())
+        };
+        old.cancel();
+        self.token.forget();
+        log::info!(
+            "session locked or suspended: cleared cached PIN and cancelled pending requests"
+        );
     }
 
     /// Accepts connections until the listener fails for good.
@@ -263,7 +304,7 @@ impl Agent {
             };
             let response = match decoded {
                 Ok(DecodedRequest::Sign(request)) => {
-                    let cancel = CancellationToken::new();
+                    let cancel = locked(&self.session_cancel).child_token();
                     let work = self.sign(&session, request, cancel.clone());
                     tokio::pin!(work);
                     let mut watching = true;
@@ -338,10 +379,12 @@ impl Agent {
                 }
             }
             Request::Extension(extension) => bind_session(session, &extension),
-            // `ssh-add -D`: the keys live on the device, what can be dropped is the PIN.
+            // `ssh-add -D`: the keys live on the device, what can be dropped is
+            // the cached PIN and any temporary background-fetch snoozes.
             Request::RemoveAllIdentities => {
                 self.token.forget();
-                log::info!("cached PIN dropped on client request");
+                locked(&self.snoozes).clear();
+                log::info!("cached PIN and active snoozes dropped on client request");
                 Response::Success
             }
             _ => Response::Failure,
@@ -380,10 +423,28 @@ impl Agent {
 
     async fn keys(&self) -> Result<Vec<KeyInfo>, Refusal> {
         let token = self.token.clone();
-        spawn_blocking(move || token.keys())
+        let require_touch_always = self.settings.require_touch_always;
+        let keys = spawn_blocking(move || token.keys())
             .await
             .map_err(|e| Refusal::Internal(e.to_string()))?
-            .map_err(Refusal::Token)
+            .map_err(Refusal::Token)?;
+        if !require_touch_always {
+            return Ok(keys);
+        }
+        Ok(keys
+            .into_iter()
+            .filter(|k| {
+                let ok = k.touch == TouchPolicy::Always;
+                if !ok {
+                    log::debug!(
+                        "hiding key {} because policy.require_touch_always is enabled (touch={:?})",
+                        k.comment,
+                        k.touch
+                    );
+                }
+                ok
+            })
+            .collect())
     }
 
     async fn identities(&self) -> Result<Vec<Identity>, Refusal> {
@@ -425,12 +486,12 @@ impl Agent {
         request: SignPayload,
         cancel: CancellationToken,
     ) -> Result<Signature, Refusal> {
-        let (key, data, flags) = match request {
+        let (key, data, flags, cred_cert) = match request {
             SignPayload::Credential {
                 credential: PublicCredential::Key(key),
                 data,
                 flags,
-            } => (key, data, flags),
+            } => (key, data, flags, None),
             SignPayload::Credential {
                 credential: PublicCredential::Cert(cert),
                 data,
@@ -439,9 +500,15 @@ impl Agent {
                 if cert.cert_type() != CertType::User {
                     return Err(Refusal::Certificate);
                 }
-                (cert.public_key().clone(), data, flags)
+                let info = UserCertInfo::from_certificate(&cert);
+                (cert.public_key().clone(), data, flags, info)
             }
-            SignPayload::UserCertKey { key, data, flags } => (key, data, flags),
+            SignPayload::UserCertKey {
+                key,
+                cert,
+                data,
+                flags,
+            } => (key, data, flags, Some(cert)),
         };
         let info = self
             .keys()
@@ -449,13 +516,19 @@ impl Agent {
             .into_iter()
             .find(|k| k.key == key)
             .ok_or(TokenError::UnknownKey)?;
-        let details = self.describe(session, &info, &data).await;
+        let (details, cert_expired) = self.describe(session, &info, &data, cred_cert).await;
         let text = prompt::render(&details);
         log::info!("signature requested: {}", prompt::summary(&details));
         log::debug!("the dialog of that request:\n{}", text.body);
         // Before the device is reserved: a request that is refused for
         // what it is does not make the key blink.
+        if cert_expired {
+            return Err(Refusal::Policy("the user certificate has expired"));
+        }
         if let Some(reason) = self.refused(&details.target) {
+            return Err(Refusal::Policy(reason));
+        }
+        if let Some(reason) = self.denied_or_snoozed(&details) {
             return Err(Refusal::Policy(reason));
         }
 
@@ -463,6 +536,11 @@ impl Agent {
             guard = self.signing.clone().lock_owned() => guard,
             _ = cancel.cancelled() => return Err(Refusal::Cancelled("the client went away")),
         };
+        // Re-check after acquiring the signing lock so queued background
+        // fetches are dropped immediately if the user just snoozed that caller.
+        if let Some(reason) = self.denied_or_snoozed(&details) {
+            return Err(Refusal::Policy(reason));
+        }
 
         // Cancelled when the request is given up for any reason: with the
         // client gone, which `cancel` says, or by the user in the dialog.
@@ -499,6 +577,10 @@ impl Agent {
                 }
                 end = dialog.ended() => break match end {
                     DialogEnd::Dismissed => "dismissed in the dialog",
+                    DialogEnd::Snoozed => {
+                        self.record_snooze(&details);
+                        "snoozed for 15 minutes"
+                    }
                     DialogEnd::NotShown => "the touch dialog could not be shown",
                 },
                 _ = cancel.cancelled() => break "the client went away",
@@ -509,6 +591,58 @@ impl Agent {
         dialog.close().await;
         self.leave_to_finish(job, reservation, touch_started);
         Err(Refusal::Cancelled(reason))
+    }
+
+    /// Checks static `[[policy.deny]]` rules and active 15-minute snoozes.
+    ///
+    /// Only applies to direct local SSH logins carrying a Git command — never
+    /// to `SSHSIG` commit signing, never to forwarded agent requests, and never
+    /// to auto-approve a signature.
+    fn denied_or_snoozed(&self, details: &Details) -> Option<&'static str> {
+        if details.forwarded || !matches!(details.target, Target::Login { .. }) {
+            return None;
+        }
+        let git = peer::git_request(&details.chain)?;
+        if self
+            .settings
+            .deny
+            .iter()
+            .any(|rule| deny_rule_matches(rule, &git))
+        {
+            return Some("denied by [[policy.deny]] rule");
+        }
+        if git.op == GitOp::Fetch
+            && let Some(caller) = &git.caller
+        {
+            let now = Instant::now();
+            let mut snoozes = locked(&self.snoozes);
+            snoozes.retain(|_, until| *until > now);
+            if snoozes.contains_key(caller) {
+                return Some("background git fetches from this caller are snoozed");
+            }
+        }
+        None
+    }
+
+    fn record_snooze(&self, details: &Details) {
+        if details.forwarded || !matches!(details.target, Target::Login { .. }) {
+            return;
+        }
+        let Some(git) = peer::git_request(&details.chain) else {
+            return;
+        };
+        if git.op != GitOp::Fetch {
+            return;
+        }
+        let Some(caller) = git.caller else {
+            return;
+        };
+        let until = Instant::now() + SNOOZE_DURATION;
+        locked(&self.snoozes).insert(caller.clone(), until);
+        log::info!(
+            "snoozed background git fetches from '{caller}' for {} minutes",
+            SNOOZE_DURATION.as_secs() / 60
+        );
     }
 
     /// Why the policy refuses a request for `target`, if it does.
@@ -552,7 +686,13 @@ impl Agent {
         });
     }
 
-    async fn describe(&self, session: &Session, key: &KeyInfo, data: &[u8]) -> Details {
+    async fn describe(
+        &self,
+        session: &Session,
+        key: &KeyInfo,
+        data: &[u8],
+        cred_cert: Option<UserCertInfo>,
+    ) -> (Details, bool) {
         let (chain, client) = match &session.relayed_chain {
             Some(relayed) => (relayed.clone(), None),
             None => match session.peer_pid {
@@ -565,12 +705,17 @@ impl Agent {
             },
         };
         let mark = locked(&self.marks).of(client);
+        let mut user_cert = cred_cert;
         let target = match request::purpose(data) {
             Purpose::UserAuth {
                 user,
                 session_id,
                 host_key,
+                user_cert: req_cert,
             } => {
+                if user_cert.is_none() {
+                    user_cert = req_cert.map(|c| *c);
+                }
                 let host_is_signed = host_key.is_some();
                 Target::Login {
                     user,
@@ -581,16 +726,26 @@ impl Agent {
             Purpose::SshSig { namespace } => Target::Signature { namespace },
             Purpose::Unknown => Target::Other { len: data.len() },
         };
-        Details {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let cert_expired = user_cert.as_ref().is_some_and(|c| !c.is_valid_at(now));
+        let cert = user_cert.map(|c| CertDetails {
+            principals: c.principals.clone(),
+            remaining: c.remaining_at(now),
+        });
+        let details = Details {
             key: key.comment.clone(),
             key_fingerprint: key.key.fingerprint(HashAlg::Sha256).to_string(),
+            cert,
             chain,
             target,
             forwarded: session.is_forwarded(),
             touch_timeout: Duration::from_millis(self.touch_timeout_ms.load(Ordering::Relaxed)),
             mark,
             lang: self.settings.lang,
-        }
+        };
+        (details, cert_expired)
     }
 
     /// Works out which server a login request is for.
@@ -717,6 +872,7 @@ enum SignPayload {
     },
     UserCertKey {
         key: KeyData,
+        cert: UserCertInfo,
         data: Vec<u8>,
         flags: u32,
     },
@@ -736,8 +892,43 @@ fn decode_sign_request_fallback(frame: &[u8]) -> Option<SignPayload> {
     if !reader.is_empty() {
         return None;
     }
-    let key = hostcert::user_cert_public_key(&blob)?;
-    Some(SignPayload::UserCertKey { key, data, flags })
+    let cert = hostcert::decode_user_cert(&blob)?;
+    let key = cert.public_key.clone();
+    Some(SignPayload::UserCertKey {
+        key,
+        cert,
+        data,
+        flags,
+    })
+}
+
+fn deny_rule_matches(rule: &DenyRule, git: &peer::GitRequest) -> bool {
+    if rule.caller.is_none() && rule.git.is_none() && rule.repo.is_none() {
+        return false;
+    }
+    if let Some(expected_op) = rule.git {
+        let actual = match git.op {
+            GitOp::Fetch => DenyGitOp::Fetch,
+            GitOp::Push => DenyGitOp::Push,
+        };
+        if actual != expected_op {
+            return false;
+        }
+    }
+    if let Some(expected_caller) = &rule.caller {
+        let Some(actual_caller) = &git.caller else {
+            return false;
+        };
+        if !actual_caller.eq_ignore_ascii_case(expected_caller) {
+            return false;
+        }
+    }
+    if let Some(pattern) = &rule.repo
+        && !hosts::wildcard_matches(pattern, &git.repo)
+    {
+        return false;
+    }
+    true
 }
 
 /// Reads configured OpenSSH user certificate files and returns the currently
@@ -855,6 +1046,8 @@ fn note_touch_timeout(
 enum DialogEnd {
     /// The user closed it: the request is cancelled.
     Dismissed,
+    /// The user clicked "Mute 15m": cancel this request and snooze this caller.
+    Snoozed,
     /// It is required and could not be shown.
     NotShown,
 }
@@ -896,7 +1089,7 @@ impl<'a> TouchDialog<'a> {
         self.show_at = match policy {
             TouchPolicy::Never => None,
             TouchPolicy::Always => Some(now),
-            TouchPolicy::Unknown => Some(now + delay),
+            TouchPolicy::Cached | TouchPolicy::Unknown => Some(now + delay),
         };
     }
 
@@ -914,6 +1107,9 @@ impl<'a> TouchDialog<'a> {
                 let shown_for = since.elapsed();
                 self.shown = None;
                 match status {
+                    Ok(status) if status.code() == Some(EXIT_SNOOZE) => {
+                        return DialogEnd::Snoozed;
+                    }
                     Ok(status) if status.success() || shown_for >= DIALOG_STARTUP => {
                         return DialogEnd::Dismissed;
                     }
@@ -1151,25 +1347,40 @@ async fn bridge_connection(stream: UnixStream, relay: &[std::ffi::OsString]) -> 
         msg.extend_from_slice(&(tags::CLIENT_INFO_EXTENSION.len() as u32).to_be_bytes());
         msg.extend_from_slice(tags::CLIENT_INFO_EXTENSION.as_bytes());
         msg.extend_from_slice(&details);
-        child_stdin
-            .write_all(&(msg.len() as u32).to_be_bytes())
-            .await?;
-        child_stdin.write_all(&msg).await?;
-        child_stdin.flush().await?;
+        let reply = tokio::time::timeout(BRIDGE_HANDSHAKE_TIMEOUT, async {
+            child_stdin
+                .write_all(&(msg.len() as u32).to_be_bytes())
+                .await?;
+            child_stdin.write_all(&msg).await?;
+            child_stdin.flush().await?;
 
-        // Drain the single response frame from the remote agent before handing
-        // the stream over to the SSH client.
-        let mut len = [0u8; 4];
-        child_stdout.read_exact(&mut len).await?;
-        let reply_len = u32::from_be_bytes(len) as usize;
-        if reply_len > MAX_MESSAGE_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "oversized bridge handshake reply",
-            ));
+            let mut len = [0u8; 4];
+            child_stdout.read_exact(&mut len).await?;
+            let reply_len = u32::from_be_bytes(len) as usize;
+            if reply_len > MAX_MESSAGE_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "oversized bridge handshake reply",
+                ));
+            }
+            let mut reply = vec![0u8; reply_len];
+            child_stdout.read_exact(&mut reply).await?;
+            Ok(reply)
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for bridge client-info acknowledgement",
+            )
+        })??;
+        if reply != [AGENT_SUCCESS] {
+            log::warn!(
+                "remote agent did not acknowledge {} (reply={reply:?}); \
+                 ensure the host runs yubihelper >= 0.2.2",
+                tags::CLIENT_INFO_EXTENSION
+            );
         }
-        let mut discard = vec![0u8; reply_len];
-        child_stdout.read_exact(&mut discard).await?;
     }
 
     let (mut client_read, mut client_write) = tokio::io::split(stream);
@@ -1385,6 +1596,101 @@ mod tests {
         assert!(!peer_allowed(1000, 0));
     }
 
+    #[test]
+    fn deny_rule_matches_caller_op_and_repo() {
+        let fetch = peer::GitRequest {
+            op: GitOp::Fetch,
+            repo: "team/project/app.git".to_owned(),
+            caller: Some("t3".to_owned()),
+        };
+        let push = peer::GitRequest {
+            op: GitOp::Push,
+            repo: "team/project/app.git".to_owned(),
+            caller: Some("t3".to_owned()),
+        };
+
+        // Empty rule matches nothing.
+        assert!(!deny_rule_matches(
+            &DenyRule {
+                caller: None,
+                git: None,
+                repo: None,
+            },
+            &fetch
+        ));
+
+        let rule = DenyRule {
+            caller: Some("T3".to_owned()),
+            git: Some(DenyGitOp::Fetch),
+            repo: Some("team/*".to_owned()),
+        };
+        assert!(deny_rule_matches(&rule, &fetch));
+        assert!(!deny_rule_matches(&rule, &push));
+
+        let other_repo = DenyRule {
+            caller: Some("t3".to_owned()),
+            git: Some(DenyGitOp::Fetch),
+            repo: Some("other/*".to_owned()),
+        };
+        assert!(!deny_rule_matches(&other_repo, &fetch));
+    }
+
+    #[test]
+    fn lock_session_cancels_active_tokens_and_forgets_pin() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ForgetToken {
+            forgets: AtomicUsize,
+        }
+        impl Token for ForgetToken {
+            fn keys(&self) -> Result<Vec<KeyInfo>, TokenError> {
+                Ok(Vec::new())
+            }
+            fn sign(
+                &self,
+                _key: &KeyData,
+                _data: &[u8],
+                _flags: u32,
+                _attendant: &mut dyn Attendant,
+            ) -> Result<Signature, TokenError> {
+                Err(TokenError::UnknownKey)
+            }
+            fn forget(&self) {
+                self.forgets.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let token = Arc::new(ForgetToken {
+            forgets: AtomicUsize::new(0),
+        });
+        let agent = Agent::new(
+            token.clone(),
+            Settings {
+                refuse: Vec::new(),
+                require_touch_always: false,
+                deny: Vec::new(),
+                dialog: None,
+                pin: PinEntry::builtin(),
+                touch_delay: Duration::ZERO,
+                known_hosts: Vec::new(),
+                ssh_configs: Vec::new(),
+                certificates: Vec::new(),
+                resolve_with_ssh: false,
+                lang: Lang::En,
+            },
+        );
+        let child = locked(&agent.session_cancel).child_token();
+        assert!(!child.is_cancelled());
+
+        agent.lock_session();
+
+        assert!(child.is_cancelled());
+        assert_eq!(token.forgets.load(Ordering::SeqCst), 1);
+        // Fresh requests after lock get an uncancelled token.
+        let next_child = locked(&agent.session_cancel).child_token();
+        assert!(!next_child.is_cancelled());
+    }
+
     #[cfg(unix)]
     #[test]
     fn socket_left_by_a_finished_agent_is_replaced() {
@@ -1473,6 +1779,8 @@ mod tests {
             Arc::new(EmptyToken),
             Settings {
                 refuse: Vec::new(),
+                require_touch_always: false,
+                deny: Vec::new(),
                 dialog: None,
                 pin: PinEntry::builtin(),
                 touch_delay: Duration::ZERO,

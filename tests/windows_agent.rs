@@ -86,6 +86,8 @@ async fn named_pipe_lists_keys_and_signs() {
         token,
         Settings {
             refuse: Vec::new(),
+            require_touch_always: false,
+            deny: Vec::new(),
             dialog: None,
             pin: PinEntry::builtin(),
             touch_delay: Duration::ZERO,
