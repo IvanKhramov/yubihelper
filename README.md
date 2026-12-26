@@ -148,9 +148,11 @@ The dialog with the same three emoji appears; read it and touch the key.
   under any agent.
 - **A touch wait cannot be interrupted.** After "Cancel" the client is refused
   at once, but the key stays busy for about 15 seconds.
-- **Keys:** RSA 1024/2048 and ECDSA P-256/P-384, plus OpenSSH user
-  certificates backed by those keys (`CertificateFile` in `ssh_config` or
-  `certificates` in `config.toml`). No Ed25519, no RSA 3072/4096.
+- **Keys:** RSA 1024/2048/3072/4096, ECDSA P-256/P-384, and Ed25519 (YubiKey
+  5.7+ PIV), plus OpenSSH user certificates backed by those keys
+  (`CertificateFile` in `ssh_config` or `certificates` in `config.toml`).
+- **Package manifests:** Scoop, Homebrew, and WinGet manifests live in
+  [packaging/](packaging/README.md).
 - **The dialog informs, it does not authorise.** If the key blinks and there
   is no dialog, do not touch it.
 

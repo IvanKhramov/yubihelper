@@ -16,6 +16,7 @@ const INS_SELECT: u8 = 0xa4;
 const INS_VERIFY: u8 = 0x20;
 const INS_GENERAL_AUTHENTICATE: u8 = 0x87;
 const INS_GET_RESPONSE: u8 = 0xc0;
+const INS_GET_METADATA: u8 = 0xf7;
 const INS_YUBIKEY_SERIAL: u8 = 0xf8;
 
 const PIV_APPLET: [u8; 5] = [0xa0, 0x00, 0x00, 0x03, 0x08];
@@ -202,6 +203,133 @@ fn verify(card: &mut impl Channel, pin: &[u8]) -> Result<(), CardError> {
     }
 }
 
+/// Raw PIV slot metadata returned by YubiKey `GET METADATA` (`INS = 0xF7`).
+///
+/// Parsed directly so YubiKey 5.7+ algorithms (`RSA 3072`, `RSA 4096`,
+/// `Ed25519`) still report their exact hardware PIN and touch policies even
+/// when `yubikey::piv::metadata` rejects the unknown algorithm byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotMetadata {
+    pub algorithm: Option<u8>,
+    pub pin_policy: Option<yubikey::PinPolicy>,
+    pub touch_policy: crate::token::TouchPolicy,
+}
+
+/// Reads raw PIV metadata (`GET METADATA`, `INS 0xF7`) for `slot` on `card`.
+pub fn get_metadata(card: &mut impl Channel, slot: u8) -> Result<SlotMetadata, CardError> {
+    select(card, &PIV_APPLET)?;
+    let (mut answer, mut sw) = exchange(card, &command(0x00, INS_GET_METADATA, 0x00, slot, &[]))?;
+    if sw != SW_OK && sw & 0xff00 != 0x6100 {
+        return Err(CardError::Status {
+            command: "reading slot metadata",
+            sw,
+        });
+    }
+    while sw & 0xff00 == 0x6100 {
+        let (data, status) = exchange(card, &command(0x00, INS_GET_RESPONSE, 0x00, 0x00, &[]))?;
+        if status != SW_OK && status & 0xff00 != 0x6100 {
+            return Err(CardError::Status {
+                command: "reading slot metadata",
+                sw: status,
+            });
+        }
+        answer.extend_from_slice(&data);
+        sw = status;
+    }
+    parse_metadata_tlv(&answer)
+}
+
+/// Reads raw PIV metadata for `slot` from the YubiKey on `reader_name`.
+pub fn slot_metadata_on_reader(
+    reader_name: &str,
+    expected_serial: u32,
+    slot: u8,
+) -> Result<SlotMetadata, CardError> {
+    let reader = CString::new(reader_name)
+        .map_err(|_| CardError::Transport("reader name contains a NUL byte".into()))?;
+    let context = pcsc::Context::establish(pcsc::Scope::User)
+        .map_err(|e| CardError::Transport(format!("connecting to PC/SC: {e}")))?;
+    let mut card = context
+        .connect(&reader, pcsc::ShareMode::Shared, pcsc::Protocols::ANY)
+        .map_err(|e| CardError::Transport(format!("opening the card: {e}")))?;
+    let transaction = card
+        .transaction()
+        .map_err(|e| CardError::Transport(format!("starting a PC/SC transaction: {e}")))?;
+    let mut held = Held(&transaction);
+    select(&mut held, &PIV_APPLET)?;
+    let found = serial(&mut held)?;
+    if found != expected_serial {
+        return Err(CardError::WrongDevice { found });
+    }
+    let meta = get_metadata(&mut held, slot);
+    let _ = transaction.end(pcsc::Disposition::LeaveCard);
+    meta
+}
+
+/// Parses the BER-TLV payload of YubiKey `GET METADATA` (`INS = 0xF7`).
+pub fn parse_metadata_tlv(mut data: &[u8]) -> Result<SlotMetadata, CardError> {
+    use crate::token::TouchPolicy;
+    use yubikey::PinPolicy;
+
+    let mut algorithm = None;
+    let mut pin_policy = None;
+    let mut touch_policy = TouchPolicy::Unknown;
+
+    while !data.is_empty() {
+        let (&tag, rest) = data
+            .split_first()
+            .ok_or(CardError::Malformed("truncated metadata"))?;
+        let (&first, rest) = rest
+            .split_first()
+            .ok_or(CardError::Malformed("truncated metadata length"))?;
+        let (len, rest) = match first {
+            len @ 0..=0x7f => (len as usize, rest),
+            0x81 => {
+                let (&len, rest) = rest
+                    .split_first()
+                    .ok_or(CardError::Malformed("truncated metadata length"))?;
+                (len as usize, rest)
+            }
+            0x82 => {
+                let (len, rest) = rest
+                    .split_at_checked(2)
+                    .ok_or(CardError::Malformed("truncated metadata length"))?;
+                (u16::from_be_bytes([len[0], len[1]]) as usize, rest)
+            }
+            _ => return Err(CardError::Malformed("unsupported metadata length")),
+        };
+        let (value, rest) = rest
+            .split_at_checked(len)
+            .ok_or(CardError::Malformed("truncated metadata value"))?;
+        data = rest;
+
+        match tag {
+            0x01 if value.len() == 1 => algorithm = Some(value[0]),
+            0x02 if value.len() == 2 => {
+                pin_policy = match value[0] {
+                    0x00 => Some(PinPolicy::Default),
+                    0x01 => Some(PinPolicy::Never),
+                    0x02 => Some(PinPolicy::Once),
+                    0x03 => Some(PinPolicy::Always),
+                    _ => None,
+                };
+                touch_policy = match value[1] {
+                    0x01 => TouchPolicy::Never,
+                    0x02 => TouchPolicy::Always,
+                    0x03 => TouchPolicy::Cached,
+                    _ => TouchPolicy::Unknown,
+                };
+            }
+            _ => {}
+        }
+    }
+    Ok(SlotMetadata {
+        algorithm,
+        pin_policy,
+        touch_policy,
+    })
+}
+
 fn general_authenticate(
     card: &mut impl Channel,
     algorithm: u8,
@@ -211,8 +339,8 @@ fn general_authenticate(
     // Dynamic authentication template: an empty response asks for the
     // signature, the challenge carries what to sign.
     let mut challenge = vec![0x82, 0x00];
-    challenge.extend_from_slice(&tlv(0x81, input));
-    let template = tlv(0x7c, &challenge);
+    challenge.extend_from_slice(&tlv(0x81, input)?);
+    let template = tlv(0x7c, &challenge)?;
 
     let refused = |sw| match sw {
         SW_SECURITY_STATUS => CardError::NotTouched,
@@ -252,19 +380,21 @@ fn general_authenticate(
     Ok(untlv(0x82, template)?.to_vec())
 }
 
-/// Tag, BER length, value.
-fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+/// Tag, BER length, value. Refuses values longer than `u16::MAX` instead of truncating.
+fn tlv(tag: u8, value: &[u8]) -> Result<Vec<u8>, CardError> {
     let mut out = vec![tag];
     match value.len() {
         len @ 0..=0x7f => out.push(len as u8),
         len @ 0x80..=0xff => out.extend_from_slice(&[0x81, len as u8]),
         len => {
+            let len16 = u16::try_from(len)
+                .map_err(|_| CardError::Malformed("input exceeds PIV TLV length limit"))?;
             out.push(0x82);
-            out.extend_from_slice(&(len as u16).to_be_bytes());
+            out.extend_from_slice(&len16.to_be_bytes());
         }
     }
     out.extend_from_slice(value);
-    out
+    Ok(out)
 }
 
 /// The value of the object with `tag` that `data` starts with.
@@ -600,5 +730,41 @@ mod tests {
         let mut card = Script::new(&[OK, SERIAL_ANSWER, answer]);
         let outcome = sign(&mut card, &request(None, 0x11, &[0x11; 32]), &mut || true);
         assert!(matches!(outcome.result, Err(CardError::Malformed(_))));
+    }
+
+    #[test]
+    fn parse_metadata_tlv_handles_piv_5_7_algorithms_and_policies() {
+        use crate::token::TouchPolicy;
+        use yubikey::PinPolicy;
+
+        // Ed25519 (0xE0), PIN Always (0x03), Touch Always (0x02), Origin Generated (0x01)
+        let raw_ed = [0x01, 0x01, 0xe0, 0x02, 0x02, 0x03, 0x02, 0x03, 0x01, 0x01];
+        let meta = parse_metadata_tlv(&raw_ed).unwrap();
+        assert_eq!(meta.algorithm, Some(0xe0));
+        assert_eq!(meta.pin_policy, Some(PinPolicy::Always));
+        assert_eq!(meta.touch_policy, TouchPolicy::Always);
+
+        // RSA-3072 (0x05), PIN Once (0x02), Touch Cached (0x03)
+        let raw_rsa3072 = [0x01, 0x01, 0x05, 0x02, 0x02, 0x02, 0x03];
+        let meta = parse_metadata_tlv(&raw_rsa3072).unwrap();
+        assert_eq!(meta.algorithm, Some(0x05));
+        assert_eq!(meta.pin_policy, Some(PinPolicy::Once));
+        assert_eq!(meta.touch_policy, TouchPolicy::Cached);
+
+        // RSA-4096 (0x16), PIN Never (0x01), Touch Never (0x01)
+        let raw_rsa4096 = [0x01, 0x01, 0x16, 0x02, 0x02, 0x01, 0x01];
+        let meta = parse_metadata_tlv(&raw_rsa4096).unwrap();
+        assert_eq!(meta.algorithm, Some(0x16));
+        assert_eq!(meta.pin_policy, Some(PinPolicy::Never));
+        assert_eq!(meta.touch_policy, TouchPolicy::Never);
+    }
+
+    #[test]
+    fn tlv_refuses_values_exceeding_u16_max() {
+        let oversized = vec![0u8; (u16::MAX as usize) + 1];
+        assert!(matches!(
+            tlv(0x81, &oversized),
+            Err(CardError::Malformed(_))
+        ));
     }
 }

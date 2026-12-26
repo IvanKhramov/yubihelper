@@ -104,11 +104,39 @@ jobs:
           cargo build --release --locked --target x86_64-apple-darwin
 
       - name: Join into a universal binary
+        env:
+          APPLE_CERT_P12_B64: ${{ secrets.APPLE_CERT_P12_B64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_B64: ${{ secrets.APPLE_NOTARY_KEY_B64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
         run: |
           mkdir dist-bin
           lipo -create -output dist-bin/yubihelper-universal-macos \
             target/aarch64-apple-darwin/release/yubihelper \
             target/x86_64-apple-darwin/release/yubihelper
+          if [ -n "$APPLE_CERT_P12_B64" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/yubihelper-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            echo "$APPLE_CERT_P12_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" dist-bin/yubihelper-universal-macos
+            if [ -n "$APPLE_NOTARY_KEY_B64" ] && [ -n "$APPLE_NOTARY_KEY_ID" ] && [ -n "$APPLE_NOTARY_ISSUER" ]; then
+              echo "$APPLE_NOTARY_KEY_B64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+              ditto -c -k --keepParent dist-bin/yubihelper-universal-macos "$RUNNER_TEMP/yubihelper-universal-macos.zip"
+              xcrun notarytool submit "$RUNNER_TEMP/yubihelper-universal-macos.zip" \
+                --key "$RUNNER_TEMP/notary.p8" \
+                --key-id "$APPLE_NOTARY_KEY_ID" \
+                --issuer "$APPLE_NOTARY_ISSUER" \
+                --wait
+            fi
+          fi
           cd dist-bin
           lipo -info yubihelper-universal-macos
           otool -L yubihelper-universal-macos
@@ -141,10 +169,20 @@ jobs:
         run: cargo test --locked
 
       - name: Build release binary
+        env:
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           cargo build --release --locked --target x86_64-pc-windows-msvc
           New-Item -ItemType Directory -Force -Path dist-bin | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/yubihelper.exe dist-bin/yubihelper-x86_64-windows.exe
+          if ($env:WINDOWS_CERT_PFX_B64) {
+            $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_B64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1 -ExpandProperty FullName
+            & $signtool sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 dist-bin/yubihelper-x86_64-windows.exe
+            Remove-Item -Force $pfx
+          }
           dist-bin/yubihelper-x86_64-windows.exe --version
           $hash = (Get-FileHash -Algorithm SHA256 dist-bin/yubihelper-x86_64-windows.exe).Hash.ToLowerInvariant()
           "$hash  yubihelper-x86_64-windows.exe" | Out-File -Encoding ascii dist-bin/yubihelper-x86_64-windows.exe.sha256

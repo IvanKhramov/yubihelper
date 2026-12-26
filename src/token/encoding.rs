@@ -5,7 +5,7 @@
 
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use ssh_agent_lib::ssh_encoding::Encode;
-use ssh_key::public::{EcdsaPublicKey, KeyData, RsaPublicKey};
+use ssh_key::public::{EcdsaPublicKey, Ed25519PublicKey, KeyData, RsaPublicKey};
 use ssh_key::{Algorithm, EcdsaCurve, HashAlg, Mpint, Signature};
 
 use super::TokenError;
@@ -16,6 +16,11 @@ pub const SSH_AGENT_RSA_SHA2_512: u32 = 4;
 
 const OID_RSA_ENCRYPTION: &str = "1.2.840.113549.1.1.1";
 const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+const OID_ED25519: &str = "1.3.101.112";
+
+/// Upper bound on raw message size handed to a PIV Ed25519 (`0xE0`) slot
+/// so BER-TLV wrapping (`0x7C` / `0x81`) never overflows `u16::MAX`.
+const MAX_ED25519_PIV_INPUT: usize = (u16::MAX as usize) - 16;
 
 /// DER prefixes of `DigestInfo` for PKCS#1 v1.5 signatures (RFC 8017, section 9.2).
 const DIGEST_INFO_SHA256: &[u8] = &[
@@ -73,6 +78,12 @@ pub fn sign_input(key: &KeyData, data: &[u8], flags: u32) -> Result<Vec<u8>, Tok
         }
         KeyData::Ecdsa(EcdsaPublicKey::NistP256(_)) => Ok(Sha256::digest(data).to_vec()),
         KeyData::Ecdsa(EcdsaPublicKey::NistP384(_)) => Ok(Sha384::digest(data).to_vec()),
+        KeyData::Ed25519(_) => {
+            if data.len() > MAX_ED25519_PIV_INPUT {
+                return Err(unsupported("message exceeds PIV Ed25519 length limit"));
+            }
+            Ok(data.to_vec())
+        }
         other => Err(unsupported(format!("key type {}", other.algorithm()))),
     }
 }
@@ -102,6 +113,15 @@ pub fn ssh_signature(key: &KeyData, flags: u32, raw: &[u8]) -> Result<Signature,
             }
             (Algorithm::Ecdsa { curve }, blob)
         }
+        KeyData::Ed25519(_) => {
+            if raw.len() != 64 {
+                return Err(TokenError::Device(format!(
+                    "malformed Ed25519 signature (expected 64 bytes, got {})",
+                    raw.len()
+                )));
+            }
+            (Algorithm::Ed25519, raw.to_vec())
+        }
         other => return Err(unsupported(format!("key type {}", other.algorithm()))),
     };
     Signature::new(algorithm, blob).map_err(|e| TokenError::Device(format!("signature: {e}")))
@@ -129,6 +149,12 @@ pub fn key_from_spki(oid: &str, bits: &[u8]) -> Result<KeyData, TokenError> {
             }
             _ => Err(unsupported("EC public key on an unsupported curve")),
         },
+        OID_ED25519 => {
+            let bytes: [u8; 32] = bits
+                .try_into()
+                .map_err(|_| unsupported("malformed Ed25519 public key"))?;
+            Ok(KeyData::Ed25519(Ed25519PublicKey(bytes)))
+        }
         other => Err(unsupported(format!("public key algorithm {other}"))),
     }
 }
@@ -281,9 +307,59 @@ mod tests {
     }
 
     #[test]
+    fn ed25519_signatures_verify() {
+        use signature::Signer as _;
+
+        let private =
+            ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
+                .unwrap();
+        let KeyData::Ed25519(raw_pub) = private.public_key().key_data() else {
+            unreachable!()
+        };
+        let key = key_from_spki(OID_ED25519, &raw_pub.0).unwrap();
+        assert_eq!(key.algorithm().as_str(), "ssh-ed25519");
+
+        let data = b"data to sign with PIV 5.7+ Ed25519";
+        let input = sign_input(&key, data, 0).unwrap();
+        assert_eq!(input, data, "PIV Ed25519 signs the raw message, not a hash");
+        let raw_sig = private.try_sign(&input).unwrap();
+        let signature = ssh_signature(&key, 0, raw_sig.as_bytes()).unwrap();
+        key.verify(data, &signature)
+            .expect("Ed25519 signature verifies");
+        assert!(key.verify(b"other data", &signature).is_err());
+
+        // Malformed lengths are rejected cleanly.
+        assert!(ssh_signature(&key, 0, &[0u8; 63]).is_err());
+        assert!(key_from_spki(OID_ED25519, &[0u8; 31]).is_err());
+    }
+
+    #[test]
+    fn rsa3072_and_rsa4096_encoding_and_padding() {
+        // Synthetic 384-byte (RSA-3072) and 512-byte (RSA-4096) moduli.
+        for mod_bytes in [384usize, 512usize] {
+            let mut n = vec![0x80u8];
+            n.resize(mod_bytes, 0x01);
+            let key = KeyData::Rsa(RsaPublicKey {
+                e: Mpint::from_positive_bytes(&[0x01, 0x00, 0x01]).unwrap(),
+                n: Mpint::from_positive_bytes(&n).unwrap(),
+            });
+            assert_eq!(rsa_modulus_len(key.rsa().unwrap()).unwrap(), mod_bytes);
+            for flags in [SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512] {
+                let block = sign_input(&key, b"payload", flags).unwrap();
+                assert_eq!(block.len(), mod_bytes);
+                assert_eq!(&block[..2], &[0x00, 0x01]);
+            }
+            assert!(matches!(
+                sign_input(&key, b"payload", 0),
+                Err(TokenError::Unsupported(_))
+            ));
+        }
+    }
+
+    #[test]
     fn unknown_public_key_algorithm_is_refused() {
         assert!(matches!(
-            key_from_spki("1.3.101.112", &[0; 32]),
+            key_from_spki("1.3.101.113", &[0; 32]),
             Err(TokenError::Unsupported(_))
         ));
     }

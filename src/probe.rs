@@ -12,14 +12,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use yubikey::piv::{self, AlgorithmId, SlotId};
+use yubikey::piv::SlotId;
 use yubikey::{PinPolicy, Serial};
 
 use crate::i18n::Lang;
 use crate::pin::{Pin, PinEntry};
 use crate::prompt::Text;
+use crate::token::card;
 use crate::token::encoding::{self, SSH_AGENT_RSA_SHA2_256};
-use crate::token::piv::{open, parse_slot, read_slots, release, slot_name};
+use crate::token::piv::{PivAlgorithm, open, parse_slot, read_slots, release, slot_name};
 
 /// Longer than the key's own touch timeout.
 const SIGN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -77,8 +78,9 @@ pub fn run(command: Command, serial: Option<u32>) -> anyhow::Result<()> {
 /// What the probe signs with.
 struct Subject {
     serial: Serial,
+    reader: String,
     slot: SlotId,
-    algorithm: AlgorithmId,
+    algorithm: PivAlgorithm,
     input: Vec<u8>,
     pin: Option<Pin>,
 }
@@ -140,6 +142,7 @@ fn cancel_probe(
     };
     let subject = Subject {
         serial,
+        reader: reader.clone(),
         slot,
         algorithm: key.algorithm,
         input: encoding::sign_input(&key.key, b"yubihelper probe", SSH_AGENT_RSA_SHA2_256)?,
@@ -268,29 +271,31 @@ impl Drop for KillOnDrop {
 }
 
 fn sign(subject: &Subject, mut touch_wait: impl FnMut()) -> Result<usize, String> {
-    let mut yubikey = open(Some(subject.serial)).map_err(|e| e.to_string())?;
-    if let Some(pin) = &subject.pin {
-        yubikey
-            .verify_pin(pin.as_bytes())
-            .map_err(|e| format!("PIN verification: {e}"))?;
-    }
-    touch_wait();
-    let result = piv::sign_data(
-        &mut yubikey,
-        &subject.input,
-        subject.algorithm,
-        subject.slot,
-    )
-    .map(|signature| signature.len())
-    .map_err(|e| format!("{e} ({e:?})"));
-    release(yubikey, true);
-    result
+    let outcome = card::sign_on_reader(
+        &subject.reader,
+        &card::Request {
+            serial: subject.serial.0,
+            pin: subject.pin.as_deref().map(String::as_bytes),
+            algorithm: subject.algorithm.id(),
+            slot: subject.slot.into(),
+            input: &subject.input,
+        },
+        &mut || {
+            touch_wait();
+            true
+        },
+    );
+    outcome
+        .result
+        .map(|signature| signature.len())
+        .map_err(|e| format!("{e} ({e:?})"))
 }
 
 fn sign_in_thread(subject: &Subject) -> Receiver<Event> {
     let (tx, rx) = mpsc::channel();
     let subject = Subject {
         serial: subject.serial,
+        reader: subject.reader.clone(),
         slot: subject.slot,
         algorithm: subject.algorithm,
         input: subject.input.clone(),
@@ -345,6 +350,7 @@ fn sign_child(slot: &str, serial: u32) -> anyhow::Result<()> {
     let pin = pin.trim_end_matches(['\r', '\n']);
 
     let mut yubikey = open(Some(Serial(serial)))?;
+    let reader = yubikey.name().to_string();
     let key = read_slots(&mut yubikey, &[slot])
         .into_iter()
         .next()
@@ -352,6 +358,7 @@ fn sign_child(slot: &str, serial: u32) -> anyhow::Result<()> {
     release(yubikey, false);
     let subject = Subject {
         serial: Serial(serial),
+        reader,
         slot,
         algorithm: key.algorithm,
         input: encoding::sign_input(&key.key, b"yubihelper probe", SSH_AGENT_RSA_SHA2_256)?,

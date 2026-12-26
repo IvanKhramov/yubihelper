@@ -266,8 +266,8 @@ failed: no dialog is wanted, and none is required.
 
 ## Limitations
 
-- RSA 1024/2048 and ECDSA P-256/P-384 keys. RSA 3072/4096 and Ed25519 are not
-  supported by the `yubikey` crate this is built on.
+- RSA 1024/2048/3072/4096, ECDSA P-256/P-384, and Ed25519 keys (RSA 3072/4096
+  and Ed25519 require YubiKey firmware 5.7+).
 - RSA signatures are `rsa-sha2-256` and `rsa-sha2-512` only, no SHA-1.
 - YubiKey 5 or newer: the serial number is read with a command older
   firmware does not have.

@@ -11,9 +11,37 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 use ssh_key::public::KeyData;
 use ssh_key::{HashAlg, Signature};
 use yubikey::certificate::Certificate;
-use yubikey::piv::{self, AlgorithmId, RetiredSlotId, SlotId};
+use yubikey::piv::{self, RetiredSlotId, SlotId};
 use yubikey::reader::Context;
 use yubikey::{PinPolicy, Serial, TouchPolicy as PivTouchPolicy, YubiKey};
+
+/// PIV algorithm identifier byte as accepted by YubiKey `GENERAL AUTHENTICATE`,
+/// including YubiKey 5.7+ `RSA 3072`, `RSA 4096`, and `Ed25519`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PivAlgorithm {
+    Rsa1024,
+    Rsa2048,
+    Rsa3072,
+    Rsa4096,
+    EccP256,
+    EccP384,
+    Ed25519,
+}
+
+impl PivAlgorithm {
+    /// Wire byte for PIV `GENERAL AUTHENTICATE` (`P1`).
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Rsa1024 => 0x06,
+            Self::Rsa2048 => 0x07,
+            Self::Rsa3072 => 0x05,
+            Self::Rsa4096 => 0x16,
+            Self::EccP256 => 0x11,
+            Self::EccP384 => 0x14,
+            Self::Ed25519 => 0xe0,
+        }
+    }
+}
 
 use super::card::{self, CardError};
 use super::encoding::{self, rsa_modulus_len};
@@ -55,7 +83,7 @@ pub fn slot_name(slot: SlotId) -> String {
 pub struct SlotKey {
     pub serial: u32,
     pub slot: SlotId,
-    pub algorithm: AlgorithmId,
+    pub algorithm: PivAlgorithm,
     pub key: KeyData,
     pub comment: String,
     /// `None` when the firmware does not report slot metadata.
@@ -286,7 +314,7 @@ impl PivToken {
                 &card::Request {
                     serial: device,
                     pin: pin.as_ref().map(|(pin, _)| pin.as_bytes()),
-                    algorithm: slot_key.algorithm.into(),
+                    algorithm: slot_key.algorithm.id(),
                     slot: slot_key.slot.into(),
                     input: &input,
                 },
@@ -466,12 +494,25 @@ pub fn read_slots(yubikey: &mut YubiKey, slots: &[SlotId]) -> Vec<SlotKey> {
                 continue;
             }
         };
-        let policy = piv::metadata(yubikey, slot).ok().and_then(|m| m.policy);
-        let touch = match policy.map(|(_, touch)| touch) {
-            Some(PivTouchPolicy::Never) => TouchPolicy::Never,
-            Some(PivTouchPolicy::Always) => TouchPolicy::Always,
-            Some(PivTouchPolicy::Cached) => TouchPolicy::Cached,
-            Some(PivTouchPolicy::Default) | None => TouchPolicy::Unknown,
+        let (pin_policy, touch) = match piv::metadata(yubikey, slot).ok().and_then(|m| m.policy) {
+            Some((pin, touch)) => (
+                Some(pin),
+                match touch {
+                    PivTouchPolicy::Never => TouchPolicy::Never,
+                    PivTouchPolicy::Always => TouchPolicy::Always,
+                    PivTouchPolicy::Cached => TouchPolicy::Cached,
+                    PivTouchPolicy::Default => TouchPolicy::Unknown,
+                },
+            ),
+            None => {
+                // YubiKey 5.7+ algorithms (RSA 3072/4096, Ed25519) make
+                // `yubikey::piv::metadata` fail on unknown AlgorithmId; read
+                // raw `GET METADATA` (INS 0xF7) directly to preserve policies.
+                match card::slot_metadata_on_reader(yubikey.name(), serial.0, slot.into()) {
+                    Ok(meta) => (meta.pin_policy, meta.touch_policy),
+                    Err(_) => (None, TouchPolicy::Unknown),
+                }
+            }
         };
         log::info!(
             "PIV slot {}: {} {}, touch {touch:?}",
@@ -493,26 +534,29 @@ pub fn read_slots(yubikey: &mut YubiKey, slots: &[SlotId]) -> Vec<SlotKey> {
             algorithm,
             key,
             comment: format!("YubiKey #{serial} PIV {}", slot_name(slot)),
-            pin_policy: policy.map(|(pin, _)| pin),
+            pin_policy,
             touch,
         });
     }
     keys
 }
 
-fn algorithm_of(key: &KeyData) -> Result<AlgorithmId, TokenError> {
+fn algorithm_of(key: &KeyData) -> Result<PivAlgorithm, TokenError> {
     use ssh_key::public::EcdsaPublicKey;
     match key {
         KeyData::Rsa(rsa) => match rsa_modulus_len(rsa)? {
-            128 => Ok(AlgorithmId::Rsa1024),
-            256 => Ok(AlgorithmId::Rsa2048),
+            128 => Ok(PivAlgorithm::Rsa1024),
+            256 => Ok(PivAlgorithm::Rsa2048),
+            384 => Ok(PivAlgorithm::Rsa3072),
+            512 => Ok(PivAlgorithm::Rsa4096),
             bytes => Err(TokenError::Unsupported(format!(
                 "RSA {} bit keys",
                 bytes * 8
             ))),
         },
-        KeyData::Ecdsa(EcdsaPublicKey::NistP256(_)) => Ok(AlgorithmId::EccP256),
-        KeyData::Ecdsa(EcdsaPublicKey::NistP384(_)) => Ok(AlgorithmId::EccP384),
+        KeyData::Ecdsa(EcdsaPublicKey::NistP256(_)) => Ok(PivAlgorithm::EccP256),
+        KeyData::Ecdsa(EcdsaPublicKey::NistP384(_)) => Ok(PivAlgorithm::EccP384),
+        KeyData::Ed25519(_) => Ok(PivAlgorithm::Ed25519),
         other => Err(TokenError::Unsupported(format!(
             "key type {}",
             other.algorithm()

@@ -1,0 +1,20 @@
+PackageIdentifier: IvanKhramov.yubihelper
+PackageVersion: 0.5.0
+PackageLocale: en-US
+Publisher: IvanKhramov
+PublisherUrl: https://github.com/IvanKhramov
+PackageName: yubihelper
+PackageUrl: https://github.com/IvanKhramov/yubihelper
+License: MIT
+ShortDescription: SSH agent for YubiKey PIV keys with a touch prompt that shows who is asking
+InstallerType: portable
+Commands:
+  - yubihelper
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/IvanKhramov/yubihelper/releases/download/v0.5.0/yubihelper-x86_64-windows.exe
+    NestedInstallerFiles:
+      - RelativeFilePath: yubihelper-x86_64-windows.exe
+        PortableCommandAlias: yubihelper
+ManifestType: singleton
+ManifestVersion: 1.6.0
