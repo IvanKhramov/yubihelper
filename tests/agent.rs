@@ -2747,3 +2747,144 @@ async fn upstream_signature_can_be_approved_by_yubikey_touch() {
 
     let _ = up_agent.kill().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relayed_confirm_records_and_enforces_git_fetch_snooze() {
+    use yubihelper::prompt::Text;
+    use yubihelper::tags::{
+        CLIENT_INFO_EXTENSION, CONFIRM_EXTENSION, encode_confirm_request, request_status,
+    };
+    use yubihelper::upstream::{Confirm, Source, Upstream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "yubikey-key", "-f"])
+        .arg(path("yk_key")))
+    .await
+    .unwrap();
+    let yk_priv = PrivateKey::read_openssh_file(&path("yk_key")).unwrap();
+    std::fs::remove_file(path("yk_key")).unwrap();
+    let token = Arc::new(SoftToken {
+        key: yk_priv,
+        touch: TouchPolicy::Always,
+        pin_wait: Duration::ZERO,
+        touch_wait: Duration::ZERO,
+        never_touched: AtomicBool::new(false),
+        asks_for_pin: AtomicBool::new(false),
+        pins: std::sync::Mutex::new(Vec::new()),
+        busy: AtomicBool::new(false),
+        overlaps: AtomicUsize::new(0),
+        signatures: AtomicUsize::new(0),
+        touch_confirm_wait: None,
+        touch_confirms: AtomicUsize::new(0),
+    });
+
+    // Stand-in dialog that clicks "Mute 15m" (exit 2) and logs every invocation.
+    let script = format!(
+        "#!/bin/sh\necho shown >> '{dir}/invocations'\nexit {snooze}\n",
+        dir = dir.path().display(),
+        snooze = agent::EXIT_SNOOZE
+    );
+    std::fs::write(path("confirm-dialog"), script).unwrap();
+    std::fs::set_permissions(
+        path("confirm-dialog"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let socket = path("agent.sock");
+    let listener = agent::bind(&socket).unwrap();
+    let settings = Settings {
+        refuse: vec![Refuse::NoDialog],
+        require_touch_always: false,
+        deny: Vec::new(),
+        dialog: None,
+        pin: PinEntry::builtin(),
+        touch_delay: Duration::ZERO,
+        known_hosts: Vec::new(),
+        ssh_configs: Vec::new(),
+        certificates: Vec::new(),
+        resolve_with_ssh: false,
+        lang: Lang::En,
+        upstream: Upstream {
+            source: Source::Off,
+            confirm: Confirm::Always,
+            touch_confirm: false,
+            own_socket: Some(socket.clone()),
+            confirm_dialog: Dialog::new(vec![
+                path("confirm-dialog").to_string_lossy().into_owned(),
+            ]),
+        },
+    };
+    tokio::spawn(Agent::new(token, settings).serve(listener));
+
+    let chain: &[(u32, &str, &[&str])] = &[
+        (
+            300,
+            "ssh",
+            &[
+                "/usr/bin/ssh",
+                "git@git.example.com",
+                "git-upload-pack 'team/demo/repo.git'",
+            ],
+        ),
+        (200, "git", &["git", "fetch"]),
+        (100, "ide-helper", &["/usr/bin/ide-helper"]),
+    ];
+    let text = Text {
+        title: "SSH key: confirm".to_owned(),
+        body: "Allow this signature?".to_owned(),
+        mark: None,
+        lang: Lang::En,
+    };
+
+    let mut client_info_msg = vec![SSH_AGENTC_EXTENSION];
+    put_string(&mut client_info_msg, CLIENT_INFO_EXTENSION.as_bytes());
+    client_info_msg.extend_from_slice(&(chain.len() as u32).to_be_bytes());
+    for (pid, name, args) in chain {
+        client_info_msg.extend_from_slice(&pid.to_be_bytes());
+        put_string(&mut client_info_msg, name.as_bytes());
+        client_info_msg.extend_from_slice(&(args.len() as u32).to_be_bytes());
+        for arg in *args {
+            put_string(&mut client_info_msg, arg.as_bytes());
+        }
+    }
+
+    let mut confirm_msg = vec![SSH_AGENTC_EXTENSION];
+    put_string(&mut confirm_msg, CONFIRM_EXTENSION.as_bytes());
+    confirm_msg.extend_from_slice(&encode_confirm_request(&text));
+
+    // First connection: dialog pops up, user clicks "Mute 15m" (exit 2).
+    let mut c1 = RawClient {
+        stream: tokio::net::UnixStream::connect(&socket).await.unwrap(),
+    };
+    assert_eq!(c1.request(&client_info_msg).await, SSH_AGENT_SUCCESS);
+    assert_eq!(c1.request(&confirm_msg).await, SSH_AGENT_FAILURE);
+
+    // Status shows the snooze is recorded for `ide-helper`.
+    let sock_for_status = socket.clone();
+    let status = tokio::task::spawn_blocking(move || request_status(&sock_for_status))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        status.contains("ide-helper"),
+        "expected snooze in status: {status}"
+    );
+
+    // Second connection from the same caller: refused silently WITHOUT spawning the dialog.
+    let mut c2 = RawClient {
+        stream: tokio::net::UnixStream::connect(&socket).await.unwrap(),
+    };
+    assert_eq!(c2.request(&client_info_msg).await, SSH_AGENT_SUCCESS);
+    assert_eq!(c2.request(&confirm_msg).await, SSH_AGENT_FAILURE);
+
+    let invocations = std::fs::read_to_string(path("invocations")).unwrap();
+    assert_eq!(
+        invocations.lines().count(),
+        1,
+        "second confirm must be silently denied while snoozed: {invocations:?}"
+    );
+}

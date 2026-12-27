@@ -640,11 +640,27 @@ impl Agent {
             log::warn!("malformed confirm@yubihelper payload");
             return Response::Failure;
         };
+        let chain = session.relayed_chain.as_deref();
+        let settings = self.settings();
+        if let Some(chain) = chain
+            && let Some(reason) = self.denied_or_snoozed_chain(&settings, chain)
+        {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            log::info!("fallback confirmation refused: {reason}");
+            return Response::Failure;
+        }
         let reservation = tokio::select! {
             guard = self.signing.clone().lock_owned() => guard,
             _ = cancel.cancelled() => return Response::Failure,
         };
         let settings = self.settings();
+        if let Some(chain) = chain
+            && let Some(reason) = self.denied_or_snoozed_chain(&settings, chain)
+        {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            log::info!("fallback confirmation refused: {reason}");
+            return Response::Failure;
+        }
         let Some(dialog) = settings.upstream.confirm_dialog.as_ref() else {
             return Response::Failure;
         };
@@ -653,7 +669,13 @@ impl Agent {
             .await
         {
             Ok(ConfirmOutcome::Allowed) => Response::Success,
-            Ok(ConfirmOutcome::Cancelled | ConfirmOutcome::Snoozed) => Response::Failure,
+            Ok(ConfirmOutcome::Snoozed) => {
+                if let Some(chain) = chain {
+                    self.record_snooze_chain(chain);
+                }
+                Response::Failure
+            }
+            Ok(ConfirmOutcome::Cancelled) => Response::Failure,
             Err(e) => {
                 log::warn!("confirm dialog failed: {e}");
                 Response::Failure
@@ -1087,7 +1109,15 @@ impl Agent {
         if details.forwarded || !matches!(details.target, Target::Login { .. }) {
             return None;
         }
-        let git = peer::git_request(&details.chain)?;
+        self.denied_or_snoozed_chain(settings, &details.chain)
+    }
+
+    fn denied_or_snoozed_chain(
+        &self,
+        settings: &Settings,
+        chain: &[Process],
+    ) -> Option<&'static str> {
+        let git = peer::git_request(chain)?;
         if settings
             .deny
             .iter()
@@ -1112,7 +1142,11 @@ impl Agent {
         if details.forwarded || !matches!(details.target, Target::Login { .. }) {
             return;
         }
-        let Some(git) = peer::git_request(&details.chain) else {
+        self.record_snooze_chain(&details.chain);
+    }
+
+    fn record_snooze_chain(&self, chain: &[Process]) {
+        let Some(git) = peer::git_request(chain) else {
             return;
         };
         if git.op != GitOp::Fetch {
