@@ -104,7 +104,7 @@ dialog:
 Description=yubihelper Windows named-pipe bridge
 
 [Service]
-ExecStart=%h/.local/bin/yubihelper bridge -a %h/.yubihelper/agent.sock -- /mnt/c/Users/<user>/AppData/Local/Microsoft/WinGet/Links/npiperelay.exe -ei -s //./pipe/yubihelper-agent
+ExecStart=%h/.local/bin/yubihelper bridge -a %h/.yubihelper/agent.sock --fallback-agent %h/.ssh/agent.sock -- /mnt/c/Users/<user>/AppData/Local/Microsoft/WinGet/Links/npiperelay.exe -ei -s //./pipe/yubihelper-agent
 Restart=always
 RestartSec=1
 
@@ -227,6 +227,14 @@ resolve_with_ssh = true  # run `ssh -G` to resolve aliases from ssh_config
 # Requests that are refused, not signed with a warning in the dialog.
 refuse = ["no-dialog"]        # default; also: "unknown-data", "host-mismatch"
 require_touch_always = false  # when true, hide and refuse PIV slots without hardware touch=always
+
+[upstream]
+# Ordinary (non-YubiKey) keys from another SSH agent:
+# "auto" (default: YKH_OTHER_AGENT / previous SSH_AUTH_SOCK / OS default),
+# "none" (YubiKey keys only), or an explicit socket / Windows pipe path.
+socket = "auto"
+# Ask before signing with an upstream key: "always" (default), "forwarded", or "never".
+confirm = "always"
 
 # Optional: silently refuse repetitive background Git fetches from noisy tools
 # before prompting or blinking the YubiKey (never auto-approves anything).

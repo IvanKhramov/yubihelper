@@ -9,6 +9,7 @@ pub mod config;
 pub mod daemon;
 pub mod doctor;
 pub mod i18n;
+pub mod icon;
 pub mod install;
 pub mod pin;
 pub mod platform;
@@ -19,6 +20,7 @@ pub mod token;
 #[cfg(windows)]
 pub mod tray;
 pub mod ui;
+pub mod upstream;
 
 // Parts of the agent that neither the program nor its tests reach into.
 mod hostcert;

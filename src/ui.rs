@@ -58,6 +58,8 @@ pub enum Kind {
     Touch,
     /// Asks for the PIN.
     Pin,
+    /// Asks for explicit Allow / Cancel approval for an upstream (non-YubiKey) key.
+    Confirm,
 }
 
 /// What the dialog shows.
@@ -77,6 +79,8 @@ pub struct View {
 #[derive(PartialEq, Eq)]
 pub enum Outcome {
     Cancelled,
+    /// User explicitly approved an upstream (non-YubiKey) signature.
+    Allowed,
     /// User asked to mute repetitive background reads from this caller for 15 minutes.
     Snoozed,
     Pin(Zeroizing<String>),
@@ -87,6 +91,7 @@ impl std::fmt::Debug for Outcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Cancelled => "Cancelled",
+            Self::Allowed => "Allowed",
             Self::Snoozed => "Snoozed",
             Self::Pin(_) => "Pin(..)",
         })
@@ -143,6 +148,13 @@ impl State {
                     pressed: true,
                     ..
                 } => self.outcome = Some(Outcome::Cancelled),
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    ..
+                } if kind == Kind::Confirm => {
+                    self.outcome = Some(Outcome::Allowed);
+                }
                 _ if kind != Kind::Pin => {}
                 Event::Text(text) | Event::Paste(text) => self.type_text(text),
                 Event::Key {
@@ -265,7 +277,7 @@ impl Summary {
         }
 
         let git = raw_who.as_deref().and_then(extract_git_context);
-        let snooze_allowed = view.kind == Kind::Touch
+        let snooze_allowed = matches!(view.kind, Kind::Touch | Kind::Confirm)
             && git.as_ref().is_some_and(|g| !g.is_push)
             && parents
                 .iter()
@@ -400,6 +412,7 @@ fn compact_heading(kind: Kind, lang: Lang, raw: &str, timeout: Option<&str>) -> 
                 raw
             }
         }
+        Kind::Confirm => raw,
     };
     match timeout {
         Some(hint) => format!("{base} ({hint})"),
@@ -546,6 +559,20 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
                     );
                     if submit.clicked() {
                         state.submit();
+                    }
+                } else if view.kind == Kind::Confirm {
+                    let allow = ui.add(
+                        egui::Button::new(
+                            RichText::new(texts.allow)
+                                .size(15.0)
+                                .strong()
+                                .color(BG_BODY),
+                        )
+                        .fill(accent)
+                        .min_size(Vec2::new(86.0, 30.0)),
+                    );
+                    if allow.clicked() {
+                        state.outcome = Some(Outcome::Allowed);
                     }
                 }
                 let cancel = ui.add(
@@ -922,14 +949,20 @@ pub fn run(title: &str, view: View) -> Result<Outcome, String> {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_app_id("yubihelper")
+            .with_icon(Arc::new(egui::IconData {
+                rgba: crate::icon::rgba(64),
+                width: 64,
+                height: 64,
+            }))
             .with_inner_size(measure(&view, fonts.as_ref()))
             .with_resizable(false)
             // The dialog draws its own title bar, see `title_bar`.
             .with_decorations(false)
             .with_always_on_top()
             // Do not steal keyboard focus for touch-only notifications; PIN
-            // entry stays active so the user can type immediately.
-            .with_active(view.kind == Kind::Pin),
+            // and upstream confirmation dialogs stay active so the user can
+            // type or press Enter/Escape immediately.
+            .with_active(view.kind != Kind::Touch),
         ..Default::default()
     };
     let app = App {

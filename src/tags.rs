@@ -27,6 +27,10 @@ pub const CLIENT_INFO_EXTENSION: &str = "client-info@yubihelper";
 pub const STATUS_EXTENSION: &str = "status@yubihelper";
 /// Local control extension asking the running agent to reload its configuration file.
 pub const RELOAD_EXTENSION: &str = "reload@yubihelper";
+/// Local extension used by `yubihelper bridge --fallback-agent` to show a
+/// native Allow/Cancel confirmation dialog on the host desktop (e.g. Windows)
+/// before signing with a local WSL SSH agent key.
+pub const CONFIRM_EXTENSION: &str = "confirm@yubihelper";
 
 /// Agent protocol message numbers.
 pub(crate) const AGENTC_EXTENSION: u8 = 27;
@@ -281,6 +285,61 @@ pub fn decode_client_info_with_mark(mut input: &[u8]) -> Option<(Vec<Process>, O
         _ => return None,
     };
     Some((chain, Some(mark)))
+}
+
+const MAX_CONFIRM_BODY: usize = 8192;
+
+fn push_bounded_string(out: &mut Vec<u8>, text: &str, max_len: usize) {
+    let truncated = if text.len() > max_len {
+        let mut end = max_len;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    out.extend_from_slice(&(truncated.len() as u32).to_be_bytes());
+    out.extend_from_slice(truncated.as_bytes());
+}
+
+/// Encodes a [`crate::prompt::Text`] for the `confirm@yubihelper` extension.
+pub fn encode_confirm_request(text: &crate::prompt::Text) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_bounded_string(&mut out, &text.title, MAX_RELAYED_TEXT);
+    push_bounded_string(&mut out, &text.body, MAX_CONFIRM_BODY);
+    push_bounded_string(
+        &mut out,
+        text.mark.as_deref().unwrap_or(""),
+        MAX_RELAYED_TEXT,
+    );
+    push_bounded_string(&mut out, text.lang.code(), 16);
+    out
+}
+
+/// Decodes a `confirm@yubihelper` extension payload into a [`crate::prompt::Text`].
+pub fn decode_confirm_request(mut input: &[u8]) -> Option<crate::prompt::Text> {
+    let title = std::str::from_utf8(take_string(&mut input)?)
+        .ok()?
+        .to_owned();
+    let body_bytes = take_string(&mut input)?;
+    if body_bytes.len() > MAX_CONFIRM_BODY {
+        return None;
+    }
+    let body = std::str::from_utf8(body_bytes).ok()?.to_owned();
+    let mark_raw = std::str::from_utf8(take_string(&mut input)?).ok()?;
+    let mark = (!mark_raw.is_empty()).then(|| mark_raw.to_owned());
+    let lang_code = std::str::from_utf8(take_string(&mut input)?).ok()?;
+    if !input.is_empty() {
+        return None;
+    }
+    let lang = crate::i18n::Lang::from_locale(lang_code).unwrap_or_default();
+    Some(crate::prompt::Text {
+        title,
+        body,
+        mark,
+        lang,
+    })
 }
 
 fn take_string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {

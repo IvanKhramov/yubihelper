@@ -33,7 +33,7 @@ fn view(kind: Kind) -> View {
         title: "yubihelper".to_string(),
         kind,
         body: match kind {
-            Kind::Touch => TOUCH_BODY,
+            Kind::Touch | Kind::Confirm => TOUCH_BODY,
             Kind::Pin => PIN_BODY,
         }
         .to_string(),
@@ -197,6 +197,38 @@ fn dialog_renders_next_hop_destination_for_jump_hosts() {
 }
 
 #[test]
+fn confirm_dialog_allows_on_button_and_enter_and_cancels_on_escape() {
+    let body = "Allow this signature?\n\
+        \n\
+        Who:   ssh db.example.com (pid 42)\n\
+        Where: alice@db.example.com\n\
+        Key:   id_ed25519_work (SHA256:abc)";
+    let make = || View {
+        title: "SSH key: confirm".to_string(),
+        kind: Kind::Confirm,
+        body: body.to_string(),
+        mark: None,
+        lang: Lang::En,
+    };
+
+    let mut harness = sized(make(), [WIDTH, 420.0]);
+    harness.run();
+    harness.get_by_label("Allow").click();
+    harness.run();
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+
+    let mut harness = sized(make(), [WIDTH, 420.0]);
+    harness.run();
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+
+    let mut harness = sized(make(), [WIDTH, 420.0]);
+    harness.run();
+    press(&mut harness, Key::Escape);
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+}
+
+#[test]
 fn typed_pin_is_returned_on_enter() {
     let mut harness = dialog(Kind::Pin);
     type_text(&mut harness, "123456");
@@ -308,8 +340,8 @@ fn own_title_bar_has_the_title_and_only_closes() {
         let expected = match kind {
             // The cross and «Отмена».
             Kind::Touch => 2,
-            // And «OK».
-            Kind::Pin => 3,
+            // And «OK» / «Разрешить».
+            Kind::Pin | Kind::Confirm => 3,
         };
         assert_eq!(buttons, expected, "{kind:?}");
         harness.get_by_label("Закрыть").click();
@@ -389,7 +421,7 @@ fn window_of_the_measured_size_shows_everything() {
         // Not a line of spare room either: the controls follow the text.
         let text = harness.get_by_label(meta).rect();
         let first_control = match kind {
-            Kind::Touch => "Отмена",
+            Kind::Touch | Kind::Confirm => "Отмена",
             Kind::Pin => "PIN: от 6 до 8 символов",
         };
         let gap = harness.get_by_label(first_control).rect().top() - text.bottom();

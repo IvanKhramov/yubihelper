@@ -161,6 +161,12 @@ pub fn report(config: &Config, config_path: Option<&Path>) -> String {
         }
     }
 
+    let _ = writeln!(
+        out,
+        "[INFO] upstream: socket={:?}, confirm={:?}",
+        config.upstream.socket, config.upstream.confirm
+    );
+
     // Known hosts and ssh_config
     let known_hosts = config.known_hosts();
     for path in &known_hosts {

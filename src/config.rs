@@ -9,6 +9,7 @@ use serde::Deserialize;
 use crate::agent::Refuse;
 use crate::pin::PinLife;
 use crate::platform;
+use crate::upstream;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -34,6 +35,29 @@ pub struct Config {
     pub dialog: DialogConfig,
     pub hosts: HostsConfig,
     pub policy: PolicyConfig,
+    pub upstream: UpstreamConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpstreamConfig {
+    /// Another SSH agent whose keys are offered after the YubiKey's keys.
+    /// `"auto"` discovers the existing agent (`YKH_OTHER_AGENT`, `SSH_AUTH_SOCK`,
+    /// or OS default such as `//./pipe/openssh-ssh-agent` on Windows); `"none"`
+    /// disables upstream proxying; any other value is a socket or pipe path.
+    pub socket: String,
+    /// When to show a confirmation dialog before using an upstream key:
+    /// `"always"` (default), `"forwarded"`, or `"never"`.
+    pub confirm: upstream::Confirm,
+}
+
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        Self {
+            socket: "auto".to_owned(),
+            confirm: upstream::Confirm::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -179,6 +203,10 @@ impl Config {
 
     pub fn certificates(&self) -> Vec<PathBuf> {
         self.certificates.iter().map(|p| expand_home(p)).collect()
+    }
+
+    pub fn upstream_source(&self) -> upstream::Source {
+        upstream::Source::parse(&self.upstream.socket, expand_home)
     }
 
     /// Serial numbers allowed by configuration, or `None` for any connected YubiKey.

@@ -30,8 +30,11 @@ malware, a touch cannot.
   `VirtualLock`) per YubiKey serial number, wiped after eight hours, and cleared
   immediately on screen lock, sleep, or unplugging the YubiKey (Windows, macOS,
   and Linux).
-- **Primary and backup YubiKeys.** Plug in one or multiple YubiKeys; each key
-  keeps its own isolated PIN cache so one device's PIN is never tried on another.
+- **Primary and backup YubiKeys, plus ordinary SSH keys.** Plug in one or
+  multiple YubiKeys (each with an isolated PIN cache) and keep using ordinary
+  keys from `ssh-agent`, macOS Keychain, GNOME Keyring, Windows
+  `openssh-ssh-agent`, or a local WSL2 `ssh-agent` behind one `SSH_AUTH_SOCK`,
+  with an **Allow / Cancel** confirmation dialog before software keys sign.
 - **Tames noisy IDE / background Git polls.** Silence repetitive background
   `git fetch` / `ls-remote` calls with `[[policy.deny]]` rules or click
   "Mute 15m" in the touch dialog, without ever weakening physical touch

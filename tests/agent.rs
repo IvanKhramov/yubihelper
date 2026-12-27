@@ -223,6 +223,7 @@ impl Harness {
             resolve_with_ssh: false,
             // The texts these tests look for are the Russian ones.
             lang: Lang::Ru,
+            upstream: yubihelper::upstream::Upstream::off(),
         };
         let socket = path("agent.sock");
         let listener = agent::bind(&socket).unwrap();
@@ -2024,6 +2025,7 @@ async fn require_touch_always_hides_non_always_keys() {
         certificates: Vec::new(),
         resolve_with_ssh: false,
         lang: Lang::En,
+        upstream: yubihelper::upstream::Upstream::off(),
     };
     tokio::spawn(Agent::new(token.clone(), settings).serve(listener));
 
@@ -2147,6 +2149,7 @@ async fn static_deny_rule_and_snooze_block_background_git_fetch() {
         certificates: Vec::new(),
         resolve_with_ssh: false,
         lang: Lang::En,
+        upstream: yubihelper::upstream::Upstream::off(),
     };
     tokio::spawn(Agent::new(token.clone(), settings).serve(listener));
 
@@ -2350,6 +2353,7 @@ async fn query_status_reload_and_unknown_extensions_work() {
         certificates: Vec::new(),
         resolve_with_ssh: false,
         lang: Lang::En,
+        upstream: yubihelper::upstream::Upstream::off(),
     };
     let cfg_for_reload = cfg_path.clone();
     let reloader = Arc::new(move || {
@@ -2367,6 +2371,7 @@ async fn query_status_reload_and_unknown_extensions_work() {
             certificates: Vec::new(),
             resolve_with_ssh: false,
             lang: Lang::En,
+            upstream: yubihelper::upstream::Upstream::off(),
         })
     });
 
@@ -2430,4 +2435,146 @@ async fn query_status_reload_and_unknown_extensions_work() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upstream_agent_keys_are_listed_confirmed_and_forwarded() {
+    use yubihelper::upstream::{Confirm, Source, Upstream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+
+    // Generate two distinct keys: one on the YubiKey SoftToken, one in a real `ssh-agent`.
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "yubikey-key", "-f"])
+        .arg(path("yk_key")))
+    .await
+    .unwrap();
+    run(Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "other-agent-key",
+            "-f",
+        ])
+        .arg(path("up_key")))
+    .await
+    .unwrap();
+
+    let yk_priv = PrivateKey::read_openssh_file(&path("yk_key")).unwrap();
+    std::fs::remove_file(path("yk_key")).unwrap();
+    let token = Arc::new(SoftToken {
+        key: yk_priv,
+        touch: TouchPolicy::Never,
+        pin_wait: Duration::ZERO,
+        touch_wait: Duration::ZERO,
+        never_touched: AtomicBool::new(false),
+        asks_for_pin: AtomicBool::new(false),
+        pins: std::sync::Mutex::new(Vec::new()),
+        busy: AtomicBool::new(false),
+        overlaps: AtomicUsize::new(0),
+        signatures: AtomicUsize::new(0),
+    });
+
+    // Start a real `ssh-agent` as the upstream agent.
+    let up_sock = path("upstream.sock");
+    let mut up_agent = Command::new("ssh-agent")
+        .args(["-D", "-a"])
+        .arg(&up_sock)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    eventually("upstream ssh-agent listens", || up_sock.exists()).await;
+
+    // Stand-in confirmation dialog: allows unless `deny-confirm` file exists.
+    let confirm_script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$YKH_TEXT\" > '{dir}/confirm.'$$\nif [ -e '{dir}/deny-confirm' ]; then exit 1; fi\nexit 0\n",
+        dir = dir.path().display()
+    );
+    std::fs::write(path("confirm-dialog"), confirm_script).unwrap();
+    std::fs::set_permissions(
+        path("confirm-dialog"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let socket = path("agent.sock");
+    let listener = agent::bind(&socket).unwrap();
+    let settings = Settings {
+        refuse: vec![Refuse::NoDialog],
+        require_touch_always: false,
+        deny: Vec::new(),
+        dialog: None,
+        pin: PinEntry::builtin(),
+        touch_delay: Duration::ZERO,
+        known_hosts: Vec::new(),
+        ssh_configs: Vec::new(),
+        certificates: Vec::new(),
+        resolve_with_ssh: false,
+        lang: Lang::En,
+        upstream: Upstream {
+            source: Source::Socket(up_sock.clone()),
+            confirm: Confirm::Always,
+            own_socket: Some(socket.clone()),
+            confirm_dialog: Dialog::new(vec![
+                path("confirm-dialog").to_string_lossy().into_owned(),
+            ]),
+        },
+    };
+    tokio::spawn(Agent::new(token.clone(), settings).serve(listener));
+
+    // `ssh-add` through yubihelper forwards transparently into upstream ssh-agent!
+    run(Command::new("ssh-add")
+        .arg(path("up_key"))
+        .env("SSH_AUTH_SOCK", &socket))
+    .await
+    .expect("ssh-add forwards to upstream agent");
+
+    // `ssh-add -L` lists YubiKey key first, then upstream key.
+    let listed = run(Command::new("ssh-add")
+        .arg("-L")
+        .env("SSH_AUTH_SOCK", &socket))
+    .await
+    .unwrap();
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), 2, "expected yubikey + upstream key: {listed}");
+    assert!(lines[0].contains("software test key"), "{listed}");
+    assert!(lines[1].contains("other-agent-key"), "{listed}");
+
+    // Signing with the upstream key succeeds when confirmation dialog returns 0 (Allow).
+    std::fs::write(path("payload"), b"hello upstream").unwrap();
+    run(Command::new("ssh-keygen")
+        .args(["-Y", "sign", "-n", "test", "-f"])
+        .arg(path("up_key.pub"))
+        .arg(path("payload"))
+        .env("SSH_AUTH_SOCK", &socket))
+    .await
+    .expect("upstream signing allowed");
+    assert_eq!(
+        token.signatures.load(Ordering::SeqCst),
+        0,
+        "upstream signature must not touch YubiKey token"
+    );
+
+    // Signing with the upstream key fails when confirmation dialog returns 1 (Cancel).
+    std::fs::write(path("deny-confirm"), b"").unwrap();
+    let denied = run(Command::new("ssh-keygen")
+        .args(["-Y", "sign", "-n", "test", "-f"])
+        .arg(path("up_key.pub"))
+        .arg(path("payload"))
+        .env("SSH_AUTH_SOCK", &socket))
+    .await;
+    assert!(
+        denied.is_err(),
+        "cancelled confirm dialog must refuse upstream sign"
+    );
+
+    let _ = up_agent.kill().await;
 }

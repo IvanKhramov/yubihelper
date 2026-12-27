@@ -31,6 +31,7 @@ use yubihelper::token::piv::{PivToken, slot_name};
 #[cfg(windows)]
 use yubihelper::tray::{self, TrayCallbacks};
 use yubihelper::ui;
+use yubihelper::upstream::{self, Upstream};
 
 /// SSH agent for YubiKey PIV keys with a touch prompt that shows who is asking.
 #[derive(Debug, Parser)]
@@ -109,6 +110,14 @@ enum Command {
         /// Local Unix socket path to listen on; overrides the configuration file.
         #[arg(short = 'a', long, value_name = "PATH")]
         socket: Option<PathBuf>,
+        /// Optional local Unix SSH agent (e.g. `~/.ssh/agent.sock`) whose ordinary
+        /// keys are offered alongside the host YubiKey, with confirmation dialogs
+        /// shown natively on the host desktop.
+        #[arg(long, value_name = "PATH")]
+        fallback_agent: Option<PathBuf>,
+        /// When to ask for confirmation before signing with a `--fallback-agent` key.
+        #[arg(long, value_enum)]
+        confirm: Option<upstream::Confirm>,
         /// Relay command and arguments (e.g. `-- npiperelay.exe -ei -s //./pipe/yubihelper-agent`).
         #[arg(required = true, trailing_var_arg = true, value_name = "COMMAND")]
         command: Vec<OsString>,
@@ -169,6 +178,7 @@ struct AgentOptions {
 enum DialogKind {
     Touch,
     Pin,
+    Confirm,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -253,7 +263,12 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         #[cfg(unix)]
-        Command::Bridge { socket, command } => run_bridge(&config, socket, command),
+        Command::Bridge {
+            socket,
+            fallback_agent,
+            confirm,
+            command,
+        } => run_bridge(&config, socket, fallback_agent, confirm, command),
         Command::Probe { command } => probe::run(command, config.serial),
     }
 }
@@ -303,6 +318,7 @@ fn show_dialog(kind: DialogKind) -> i32 {
         kind: match kind {
             DialogKind::Touch => ui::Kind::Touch,
             DialogKind::Pin => ui::Kind::Pin,
+            DialogKind::Confirm => ui::Kind::Confirm,
         },
         // The mark is drawn large on its own; its line in the text is for
         // dialogs that cannot do that.
@@ -330,10 +346,11 @@ fn show_dialog(kind: DialogKind) -> i32 {
             };
             if written.is_ok() { 0 } else { FAILED }
         }
+        Ok(ui::Outcome::Allowed) => 0,
         // For the touch dialog leaving is all there is to say.
         Ok(ui::Outcome::Cancelled) => match kind {
             DialogKind::Touch => 0,
-            DialogKind::Pin => pin::EXIT_CANCELLED,
+            DialogKind::Pin | DialogKind::Confirm => pin::EXIT_CANCELLED,
         },
         Ok(ui::Outcome::Snoozed) => agent::EXIT_SNOOZE,
         Err(e) => {
@@ -361,7 +378,7 @@ fn print_mark(socket: &Path, label: Option<&str>, always: bool) {
     }
 }
 
-fn agent_settings(config: &Config, lang: Lang) -> Settings {
+fn agent_settings(config: &Config, lang: Lang, own_socket: Option<PathBuf>) -> Settings {
     Settings {
         refuse: config.policy.refuse.clone(),
         require_touch_always: config.policy.require_touch_always,
@@ -377,18 +394,32 @@ fn agent_settings(config: &Config, lang: Lang) -> Settings {
         certificates: config.certificates(),
         resolve_with_ssh: config.hosts.resolve_with_ssh,
         lang,
+        upstream: Upstream {
+            source: config.upstream_source(),
+            confirm: config.upstream.confirm,
+            own_socket,
+            confirm_dialog: Dialog::builtin_confirm(),
+        },
     }
 }
 
 fn make_reloader(
     config_path: Option<&Path>,
     lang: Lang,
+    own_socket: PathBuf,
 ) -> Arc<dyn Fn() -> Result<Settings, String> + Send + Sync> {
     let path = config_path.map(Path::to_path_buf);
     Arc::new(move || {
         let cfg = Config::load(path.as_deref()).map_err(|e| format!("{e:#}"))?;
-        Ok(agent_settings(&cfg, lang))
+        Ok(agent_settings(&cfg, lang, Some(own_socket.clone())))
     })
+}
+
+fn previous_auth_sock(own_socket: &Path) -> Option<PathBuf> {
+    let current = std::env::var_os("SSH_AUTH_SOCK").filter(|v| !v.is_empty())?;
+    let path = PathBuf::from(current);
+    let norm = platform::normalize_socket_path(&path).unwrap_or_else(|_| path.clone());
+    (norm != own_socket).then_some(path)
 }
 
 #[cfg(unix)]
@@ -412,12 +443,13 @@ fn run_agent(
     let path =
         platform::normalize_socket_path(&options.socket.unwrap_or_else(|| config.socket_path()))
             .context("resolving the socket path")?;
+    let prev_sock = previous_auth_sock(&path);
     // The language of the terminal the agent is started from.
     let lang = Lang::from_env();
     let agent = Agent::new_with_reloader(
         Arc::new(token(config, options.life)?.with_language(lang)),
-        agent_settings(config, lang),
-        Some(make_reloader(config_path, lang)),
+        agent_settings(config, lang, Some(path.clone())),
+        Some(make_reloader(config_path, lang, path.clone())),
     );
     let for_lock = agent.clone();
     platform::watch_session_lock(Arc::new(move || for_lock.lock_session()));
@@ -429,14 +461,20 @@ fn run_agent(
         && let Some(Ok(pid)) = agent::running(&path)
     {
         if options.command.is_empty() {
-            print!("{}", shell.start_commands(&path, pid));
+            print!(
+                "{}",
+                shell.start_commands_with_other(&path, pid, prev_sock.as_deref())
+            );
             return Ok(());
         }
-        let error = std::process::Command::new(&options.command[0])
-            .args(&options.command[1..])
+        let mut cmd = std::process::Command::new(&options.command[0]);
+        cmd.args(&options.command[1..])
             .env("SSH_AUTH_SOCK", &path)
-            .env("SSH_AGENT_PID", pid.to_string())
-            .exec();
+            .env("SSH_AGENT_PID", pid.to_string());
+        if let Some(prev) = &prev_sock {
+            cmd.env(upstream::OTHER_AGENT_VARIABLE, prev);
+        }
+        let error = cmd.exec();
         return Err(error).with_context(|| format!("running {}", options.command[0].display()));
     }
     // Everything that can fail for a reason the user should read about
@@ -453,11 +491,14 @@ fn run_agent(
         match daemon::fork().context("starting the agent process")? {
             Fork::Parent { child } => {
                 drop(listener);
-                let error = std::process::Command::new(&options.command[0])
-                    .args(&options.command[1..])
+                let mut cmd = std::process::Command::new(&options.command[0]);
+                cmd.args(&options.command[1..])
                     .env("SSH_AUTH_SOCK", &path)
-                    .env("SSH_AGENT_PID", child.to_string())
-                    .exec();
+                    .env("SSH_AGENT_PID", child.to_string());
+                if let Some(prev) = &prev_sock {
+                    cmd.env(upstream::OTHER_AGENT_VARIABLE, prev);
+                }
+                let error = cmd.exec();
                 let _ = daemon::terminate(child);
                 return Err(error)
                     .with_context(|| format!("running {}", options.command[0].display()));
@@ -469,12 +510,18 @@ fn run_agent(
             }
         }
     } else if options.foreground || options.debug {
-        print!("{}", shell.start_commands(&path, std::process::id()));
+        print!(
+            "{}",
+            shell.start_commands_with_other(&path, std::process::id(), prev_sock.as_deref())
+        );
         std::io::stdout().flush()?;
     } else {
         match daemon::fork().context("going to the background")? {
             Fork::Parent { child } => {
-                print!("{}", shell.start_commands(&path, child));
+                print!(
+                    "{}",
+                    shell.start_commands_with_other(&path, child, prev_sock.as_deref())
+                );
                 std::io::stdout().flush()?;
                 // The socket and its file are the child's now.
                 std::process::exit(0);
@@ -533,6 +580,8 @@ fn run_agent(
 fn run_bridge(
     config: &Config,
     socket: Option<PathBuf>,
+    fallback_agent: Option<PathBuf>,
+    confirm: Option<upstream::Confirm>,
     command: Vec<OsString>,
 ) -> anyhow::Result<()> {
     let path = platform::normalize_socket_path(&socket.unwrap_or_else(|| config.socket_path()))
@@ -540,6 +589,19 @@ fn run_bridge(
     let listener = agent::bind_std(&path).with_context(|| format!("binding {}", path.display()))?;
     let socket_file =
         agent::SocketFile::at(&path).with_context(|| format!("looking at {}", path.display()))?;
+    let fallback_agent = fallback_agent.map(|p| match p.strip_prefix("~") {
+        Ok(rest) => platform::home_dir().join(rest),
+        Err(_) => p,
+    });
+    let bridge_opts = Arc::new(agent::BridgeOptions {
+        relay: command,
+        fallback_agent,
+        confirm: confirm.unwrap_or(config.upstream.confirm),
+        known_hosts: config.known_hosts(),
+        ssh_configs: config.ssh_configs(),
+        resolve_with_ssh: config.hosts.resolve_with_ssh,
+        lang: Lang::from_env(),
+    });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -551,7 +613,7 @@ fn run_bridge(
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut hangup = signal(SignalKind::hangup())?;
         let result = tokio::select! {
-            result = agent::serve_bridge(listener, Arc::new(command)) => result.context("bridging"),
+            result = agent::serve_bridge(listener, bridge_opts) => result.context("bridging"),
             _ = terminate.recv() => Ok(()),
             _ = interrupt.recv() => Ok(()),
             _ = hangup.recv() => Ok(()),
@@ -583,18 +645,26 @@ fn run_agent(
         platform::normalize_socket_path(&options.socket.unwrap_or_else(|| config.socket_path()))
             .context("resolving the named pipe path")?;
 
+    let prev_sock = previous_auth_sock(&path);
     if !options.foreground
         && !options.debug
         && let Some(Ok(pid)) = agent::running(&path)
     {
         if options.command.is_empty() {
-            print!("{}", shell.start_commands(&path, pid));
+            print!(
+                "{}",
+                shell.start_commands_with_other(&path, pid, prev_sock.as_deref())
+            );
             return Ok(());
         }
-        let status = std::process::Command::new(&options.command[0])
-            .args(&options.command[1..])
+        let mut cmd = std::process::Command::new(&options.command[0]);
+        cmd.args(&options.command[1..])
             .env("SSH_AUTH_SOCK", &path)
-            .env("SSH_AGENT_PID", pid.to_string())
+            .env("SSH_AGENT_PID", pid.to_string());
+        if let Some(prev) = &prev_sock {
+            cmd.env(upstream::OTHER_AGENT_VARIABLE, prev);
+        }
+        let status = cmd
             .status()
             .with_context(|| format!("running {}", options.command[0].display()))?;
         std::process::exit(status.code().unwrap_or(1));
@@ -602,11 +672,14 @@ fn run_agent(
 
     if !options.command.is_empty() {
         let child_pid = spawn_background_windows_agent(config_path, &path, options.life)?;
-        let status = std::process::Command::new(&options.command[0])
-            .args(&options.command[1..])
+        let mut cmd = std::process::Command::new(&options.command[0]);
+        cmd.args(&options.command[1..])
             .env("SSH_AUTH_SOCK", &path)
-            .env("SSH_AGENT_PID", child_pid.to_string())
-            .status();
+            .env("SSH_AGENT_PID", child_pid.to_string());
+        if let Some(prev) = &prev_sock {
+            cmd.env(upstream::OTHER_AGENT_VARIABLE, prev);
+        }
+        let status = cmd.status();
         let _ = daemon::terminate(child_pid);
         let status = status.with_context(|| format!("running {}", options.command[0].display()))?;
         std::process::exit(status.code().unwrap_or(1));
@@ -614,7 +687,10 @@ fn run_agent(
 
     if !options.foreground && !options.debug {
         let pid = spawn_background_windows_agent(config_path, &path, options.life)?;
-        print!("{}", shell.start_commands(&path, pid));
+        print!(
+            "{}",
+            shell.start_commands_with_other(&path, pid, prev_sock.as_deref())
+        );
         std::io::stdout().flush()?;
         return Ok(());
     }
@@ -622,8 +698,8 @@ fn run_agent(
     let lang = Lang::from_env();
     let agent = Agent::new_with_reloader(
         Arc::new(token(config, options.life)?.with_language(lang)),
-        agent_settings(config, lang),
-        Some(make_reloader(config_path, lang)),
+        agent_settings(config, lang, Some(path.clone())),
+        Some(make_reloader(config_path, lang, path.clone())),
     );
     let for_lock = agent.clone();
     platform::watch_session_lock(Arc::new(move || for_lock.lock_session()));

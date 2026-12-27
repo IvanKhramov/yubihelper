@@ -197,6 +197,15 @@ pub fn render_pin(details: &Details, request: &str, error: Option<&str>) -> Text
     Text::new(texts.title_pin, lines, details)
 }
 
+/// The text of the dialog that asks the user to confirm a signature made by
+/// an upstream (non-YubiKey) SSH agent key.
+pub fn render_confirm(details: &Details) -> Text {
+    let texts = details.lang.texts();
+    let mut lines = vec![texts.confirm_heading.to_string(), String::new()];
+    lines.extend(facts(details));
+    Text::new(texts.title_confirm, lines, details)
+}
+
 /// A request in one line, for the log: who asks, for what, with which key.
 ///
 /// A log is kept far longer than a dialog is on screen, and other eyes read
@@ -421,10 +430,50 @@ pub struct Dialog {
     command: Vec<String>,
 }
 
+/// Result of running a confirmation dialog (`yubihelper dialog confirm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    Allowed,
+    Cancelled,
+    Snoozed,
+}
+
 impl Dialog {
     /// Returns `None` for an empty command, which means "no dialog".
     pub fn new(command: Vec<String>) -> Option<Self> {
         (!command.is_empty()).then_some(Self { command })
+    }
+
+    /// Built-in confirmation dialog (`yubihelper dialog confirm`).
+    pub fn builtin_confirm() -> Option<Self> {
+        Self::new(crate::platform::builtin_dialog("confirm"))
+    }
+
+    /// Runs the confirmation dialog and waits until the user answers or `cancel`
+    /// fires. Exit 0 = Allowed, exit `EXIT_SNOOZE` (2) = Snoozed, anything else = Cancelled.
+    pub async fn confirm(
+        &self,
+        text: &Text,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> std::io::Result<ConfirmOutcome> {
+        let mut child = self.spawn(text)?;
+        tokio::select! {
+            status = child.wait() => {
+                let status = status?;
+                if status.success() {
+                    Ok(ConfirmOutcome::Allowed)
+                } else if status.code() == Some(crate::agent::EXIT_SNOOZE) {
+                    Ok(ConfirmOutcome::Snoozed)
+                } else {
+                    Ok(ConfirmOutcome::Cancelled)
+                }
+            }
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                Ok(ConfirmOutcome::Cancelled)
+            }
+        }
     }
 
     /// Starts the dialog. Dropping the returned child closes it.

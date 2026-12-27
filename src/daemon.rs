@@ -30,31 +30,71 @@ impl Shell {
 
     /// Commands that make a shell use the agent.
     pub fn start_commands(self, socket: &Path, pid: u32) -> String {
+        self.start_commands_with_other(socket, pid, None)
+    }
+
+    /// Commands that make a shell use the agent while preserving a previous
+    /// `SSH_AUTH_SOCK` in `YKH_OTHER_AGENT` so upstream keys remain reachable.
+    pub fn start_commands_with_other(
+        self,
+        socket: &Path,
+        pid: u32,
+        other_agent: Option<&Path>,
+    ) -> String {
         let raw = socket.to_string_lossy();
+        let other = other_agent.filter(|other| *other != socket);
         match self {
             Self::Sh => {
+                let mut out = String::new();
+                if let Some(other) = other {
+                    let q = quote(&other.to_string_lossy());
+                    out.push_str(&format!(
+                        "{}={q}; export {};\n",
+                        crate::upstream::OTHER_AGENT_VARIABLE,
+                        crate::upstream::OTHER_AGENT_VARIABLE
+                    ));
+                }
                 let socket = quote(&raw);
-                format!(
+                out.push_str(&format!(
                     "SSH_AUTH_SOCK={socket}; export SSH_AUTH_SOCK;\n\
                      SSH_AGENT_PID={pid}; export SSH_AGENT_PID;\n\
                      echo Agent pid {pid};\n"
-                )
+                ));
+                out
             }
             Self::Csh => {
+                let mut out = String::new();
+                if let Some(other) = other {
+                    let q = quote(&other.to_string_lossy());
+                    out.push_str(&format!(
+                        "setenv {} {q};\n",
+                        crate::upstream::OTHER_AGENT_VARIABLE
+                    ));
+                }
                 let socket = quote(&raw);
-                format!(
+                out.push_str(&format!(
                     "setenv SSH_AUTH_SOCK {socket};\n\
                      setenv SSH_AGENT_PID {pid};\n\
                      echo Agent pid {pid};\n"
-                )
+                ));
+                out
             }
             Self::PowerShell => {
+                let mut out = String::new();
+                if let Some(other) = other {
+                    let q = quote_powershell(&other.to_string_lossy());
+                    out.push_str(&format!(
+                        "$env:{} = {q};\n",
+                        crate::upstream::OTHER_AGENT_VARIABLE
+                    ));
+                }
                 let socket = quote_powershell(&raw);
-                format!(
+                out.push_str(&format!(
                     "$env:SSH_AUTH_SOCK = {socket};\n\
                      $env:SSH_AGENT_PID = '{pid}';\n\
                      Write-Output \"Agent pid {pid}\";\n"
-                )
+                ));
+                out
             }
         }
     }

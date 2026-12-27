@@ -96,6 +96,7 @@ async fn named_pipe_lists_keys_and_signs() {
             certificates: Vec::new(),
             resolve_with_ssh: false,
             lang: Lang::En,
+            upstream: yubihelper::upstream::Upstream::off(),
         },
     );
     let server = tokio::spawn(agent.serve(listener));

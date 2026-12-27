@@ -94,7 +94,9 @@ pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
 pub struct Texts {
     pub title_touch: &'static str,
     pub title_pin: &'static str,
+    pub title_confirm: &'static str,
     pub touch_heading: &'static str,
+    pub confirm_heading: &'static str,
     /// `{secs}`.
     pub touch_timeout: &'static str,
     /// Starts a line that must stand out.
@@ -135,6 +137,7 @@ pub struct Texts {
     pub pin_empty: &'static str,
     pub pin_hint: &'static str,
     pub cancel: &'static str,
+    pub allow: &'static str,
     pub mute_15m: &'static str,
     pub close: &'static str,
     pub submit: &'static str,
@@ -142,11 +145,13 @@ pub struct Texts {
 
 impl Texts {
     /// All of them, for checks that go over every text.
-    pub fn all(&self) -> [&'static str; 35] {
+    pub fn all(&self) -> [&'static str; 38] {
         [
             self.title_touch,
             self.title_pin,
+            self.title_confirm,
             self.touch_heading,
+            self.confirm_heading,
             self.touch_timeout,
             self.warning,
             self.mark,
@@ -176,6 +181,7 @@ impl Texts {
             self.pin_empty,
             self.pin_hint,
             self.cancel,
+            self.allow,
             self.mute_15m,
             self.close,
             self.submit,
@@ -186,7 +192,9 @@ impl Texts {
 static EN: Texts = Texts {
     title_touch: "YubiKey: touch the key",
     title_pin: "YubiKey: PIN",
+    title_confirm: "SSH key: confirm",
     touch_heading: "Touch the key to allow the signature.",
+    confirm_heading: "Allow this signature?",
     touch_timeout: "About {secs} s to touch. After \"Cancel\" the key stays busy until that time runs out.",
     warning: "WARNING",
     mark: "Mark:  ",
@@ -216,6 +224,7 @@ static EN: Texts = Texts {
     pin_empty: "The PIN cannot be empty",
     pin_hint: "PIN: 6 to 8 characters",
     cancel: "Cancel",
+    allow: "Allow",
     mute_15m: "Mute 15m",
     close: "Close",
     submit: "OK",
@@ -224,7 +233,9 @@ static EN: Texts = Texts {
 static RU: Texts = Texts {
     title_touch: "YubiKey: коснись ключа",
     title_pin: "YubiKey: PIN",
+    title_confirm: "SSH-ключ: подтверждение",
     touch_heading: "Коснись ключа, чтобы разрешить подпись.",
+    confirm_heading: "Разрешить подпись?",
     touch_timeout: "На касание около {secs} с. После «Отмены» ключ занят, пока это время не выйдет.",
     warning: "ВНИМАНИЕ",
     mark: "Метка: ",
@@ -254,6 +265,7 @@ static RU: Texts = Texts {
     pin_empty: "PIN не может быть пустым",
     pin_hint: "PIN: от 6 до 8 символов",
     cancel: "Отмена",
+    allow: "Разрешить",
     mute_15m: "Заглушить 15м",
     close: "Закрыть",
     submit: "OK",
@@ -262,7 +274,9 @@ static RU: Texts = Texts {
 static FI: Texts = Texts {
     title_touch: "YubiKey: kosketa avainta",
     title_pin: "YubiKey: PIN",
+    title_confirm: "SSH-avain: vahvista",
     touch_heading: "Kosketa avainta salliaksesi allekirjoituksen.",
+    confirm_heading: "Sallitaanko allekirjoitus?",
     touch_timeout: "Kosketukseen on aikaa noin {secs} s. Peruutuksen jälkeen avain on varattu, kunnes aika kuluu umpeen.",
     warning: "VAROITUS",
     mark: "Merkki: ",
@@ -292,6 +306,7 @@ static FI: Texts = Texts {
     pin_empty: "PIN-koodi ei voi olla tyhjä",
     pin_hint: "PIN: 6-8 merkkiä",
     cancel: "Peruuta",
+    allow: "Salli",
     mute_15m: "Vaimenna 15m",
     close: "Sulje",
     submit: "OK",

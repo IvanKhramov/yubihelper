@@ -38,10 +38,14 @@ use crate::locked;
 use crate::peer::{self, GitOp, Process};
 use crate::pin::{Pin, PinEntry};
 use crate::platform;
-use crate::prompt::{self, CertDetails, Details, Dialog, Host, Target};
+use crate::prompt::{self, CertDetails, ConfirmOutcome, Details, Dialog, Host, Target};
 use crate::request::{self, Bind, HostIdentity, HostKey, Purpose};
 use crate::tags::{self, Marks};
 use crate::token::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
+#[cfg(unix)]
+use crate::upstream;
+use crate::upstream::Upstream;
+use zeroize::Zeroizing;
 
 /// Upper bound for one protocol message, the same as in OpenSSH.
 const MAX_MESSAGE_LEN: usize = 256 * 1024;
@@ -56,7 +60,16 @@ const DIALOG_ATTEMPTS: u32 = 2;
 const MAX_BINDS: usize = 16;
 
 const SESSION_BIND: &str = "session-bind@openssh.com";
+#[cfg(unix)]
+const AGENTC_REQUEST_IDENTITIES: u8 = 11;
 const AGENTC_SIGN_REQUEST: u8 = 13;
+const AGENTC_ADD_IDENTITY: u8 = 17;
+const AGENTC_REMOVE_IDENTITY: u8 = 18;
+const AGENTC_REMOVE_ALL_IDENTITIES: u8 = 19;
+const AGENTC_LOCK: u8 = 22;
+const AGENTC_UNLOCK: u8 = 23;
+const AGENTC_ADD_ID_CONSTRAINED: u8 = 25;
+const AGENT_FAILURE: u8 = 5;
 #[cfg(unix)]
 const AGENT_SUCCESS: u8 = 6;
 
@@ -118,6 +131,8 @@ pub struct Settings {
     pub resolve_with_ssh: bool,
     /// The language of the dialogs.
     pub lang: Lang,
+    /// Optional upstream SSH agent for non-YubiKey keys.
+    pub upstream: Upstream,
 }
 
 type SettingsReloader = Arc<dyn Fn() -> Result<Settings, String> + Send + Sync>;
@@ -400,6 +415,38 @@ impl Agent {
                     _ => return,
                 },
             };
+
+            // Forward raw upstream-only mutation frames (`ssh-add`, `-d`, lock/unlock)
+            // without decoding private key material, wiping the buffer immediately.
+            if let Some(&msg_type) = frame.first()
+                && matches!(
+                    msg_type,
+                    AGENTC_ADD_IDENTITY
+                        | AGENTC_REMOVE_IDENTITY
+                        | AGENTC_LOCK
+                        | AGENTC_UNLOCK
+                        | AGENTC_ADD_ID_CONSTRAINED
+                )
+            {
+                let raw_reply = if !session.is_forwarded() {
+                    let up = self.settings().upstream;
+                    if !up.is_off() {
+                        up.forward_sensitive(Zeroizing::new(frame.to_vec()))
+                            .await
+                            .unwrap_or_else(|_| vec![AGENT_FAILURE])
+                    } else {
+                        vec![AGENT_FAILURE]
+                    }
+                } else {
+                    vec![AGENT_FAILURE]
+                };
+                if frames.send(Bytes::from(raw_reply)).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+
+            let raw_frame = frame.clone();
             let decoded = match Request::decode(&mut &frame[..]) {
                 Ok(Request::SignRequest(request)) => {
                     Ok(DecodedRequest::Sign(SignPayload::Credential {
@@ -407,6 +454,9 @@ impl Agent {
                         data: request.data,
                         flags: request.flags,
                     }))
+                }
+                Ok(Request::Extension(ext)) if ext.name == tags::CONFIRM_EXTENSION => {
+                    Ok(DecodedRequest::Confirm(ext.details.as_ref().to_vec()))
                 }
                 Ok(request) => Ok(DecodedRequest::Other(request)),
                 Err(e) => decode_sign_request_fallback(&frame)
@@ -416,7 +466,28 @@ impl Agent {
             let response = match decoded {
                 Ok(DecodedRequest::Sign(request)) => {
                     let cancel = locked(&self.session_cancel).child_token();
-                    let work = self.sign(&session, request, cancel.clone());
+                    let work = self.sign(&session, request, raw_frame.freeze(), cancel.clone());
+                    tokio::pin!(work);
+                    let mut watching = true;
+                    loop {
+                        tokio::select! {
+                            response = &mut work => break response,
+                            next = frames.next(), if watching => {
+                                watching = false;
+                                match next {
+                                    Some(Ok(frame)) => read_ahead = Some(frame),
+                                    _ => {
+                                        hung_up = true;
+                                        cancel.cancel();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(DecodedRequest::Confirm(payload)) => {
+                    let cancel = locked(&self.session_cancel).child_token();
+                    let work = self.handle_confirm(&session, payload, cancel.clone());
                     tokio::pin!(work);
                     let mut watching = true;
                     loop {
@@ -484,6 +555,7 @@ impl Agent {
                     tags::CLIENT_INFO_EXTENSION,
                     tags::STATUS_EXTENSION,
                     tags::RELOAD_EXTENSION,
+                    tags::CONFIRM_EXTENSION,
                 ] {
                     details.extend_from_slice(&(name.len() as u32).to_be_bytes());
                     details.extend_from_slice(name.as_bytes());
@@ -538,11 +610,15 @@ impl Agent {
                 }
             }
             Request::Extension(extension) => bind_session(session, &extension),
-            // `ssh-add -D`: the keys live on the device, what can be dropped is
-            // the cached PIN and any temporary background-fetch snoozes.
+            // `ssh-add -D`: drop cached PINs and active snoozes, and forward to
+            // the upstream agent when configured on a direct connection.
             Request::RemoveAllIdentities => {
                 self.token.forget();
                 locked(&self.snoozes).clear();
+                let up = self.settings().upstream;
+                if !session.is_forwarded() && !up.is_off() {
+                    let _ = up.roundtrip(&[AGENTC_REMOVE_ALL_IDENTITIES]).await;
+                }
                 log::info!("cached PIN and active snoozes dropped on client request");
                 Response::Success
             }
@@ -550,6 +626,37 @@ impl Agent {
         }
     }
 
+    /// Shows a native confirmation dialog on behalf of `yubihelper bridge --fallback-agent`.
+    async fn handle_confirm(
+        &self,
+        session: &Session,
+        payload: Vec<u8>,
+        cancel: CancellationToken,
+    ) -> Response {
+        if session.is_forwarded() {
+            return Response::Failure;
+        }
+        let Some(text) = tags::decode_confirm_request(&payload) else {
+            log::warn!("malformed confirm@yubihelper payload");
+            return Response::Failure;
+        };
+        let _reservation = tokio::select! {
+            guard = self.signing.clone().lock_owned() => guard,
+            _ = cancel.cancelled() => return Response::Failure,
+        };
+        let settings = self.settings();
+        let Some(dialog) = settings.upstream.confirm_dialog.as_ref() else {
+            return Response::Failure;
+        };
+        match dialog.confirm(&text, cancel).await {
+            Ok(ConfirmOutcome::Allowed) => Response::Success,
+            Ok(ConfirmOutcome::Cancelled | ConfirmOutcome::Snoozed) => Response::Failure,
+            Err(e) => {
+                log::warn!("confirm dialog failed: {e}");
+                Response::Failure
+            }
+        }
+    }
     /// Hands the program that ran the asking helper its mark.
     async fn issue_mark(&self, session: &Session) -> Response {
         let Some(helper) = session.peer_pid else {
@@ -608,11 +715,12 @@ impl Agent {
 
     async fn identities(&self) -> Result<Vec<Identity>, Refusal> {
         let keys = self.keys().await?;
+        let settings = self.settings();
         let mut identities = Vec::new();
-        let cert_paths = self.settings().certificates;
-        if !cert_paths.is_empty() && !keys.is_empty() {
+        if !settings.certificates.is_empty() && !keys.is_empty() {
+            let paths = settings.certificates.clone();
             let slot_keys = keys.clone();
-            let certs = spawn_blocking(move || load_user_certificates(&cert_paths, &slot_keys))
+            let certs = spawn_blocking(move || load_user_certificates(&paths, &slot_keys))
                 .await
                 .unwrap_or_default();
             identities.extend(certs);
@@ -621,6 +729,13 @@ impl Agent {
             credential: PublicCredential::Key(k.key),
             comment: k.comment,
         }));
+        if !settings.upstream.is_off() {
+            for up_id in settings.upstream.identities().await {
+                if !identities.iter().any(|i| i.credential == up_id.credential) {
+                    identities.push(up_id);
+                }
+            }
+        }
         Ok(identities)
     }
 
@@ -628,9 +743,10 @@ impl Agent {
         &self,
         session: &Session,
         request: SignPayload,
+        raw_frame: Bytes,
         cancel: CancellationToken,
     ) -> Response {
-        match self.try_sign(session, request, cancel).await {
+        match self.try_sign(session, request, raw_frame, cancel).await {
             Ok(signature) => Response::SignResponse(signature),
             Err(e) => {
                 log::warn!("signature refused: {e}");
@@ -643,6 +759,7 @@ impl Agent {
         &self,
         session: &Session,
         request: SignPayload,
+        raw_frame: Bytes,
         cancel: CancellationToken,
     ) -> Result<Signature, Refusal> {
         let (key, data, flags, cred_cert) = match request {
@@ -669,13 +786,13 @@ impl Agent {
                 flags,
             } => (key, data, flags, Some(cert)),
         };
-        let info = self
-            .keys()
-            .await?
-            .into_iter()
-            .find(|k| k.key == key)
-            .ok_or(TokenError::UnknownKey)?;
         let settings = self.settings();
+        let token_key = self.keys().await?.into_iter().find(|k| k.key == key);
+        let Some(info) = token_key else {
+            return self
+                .try_sign_upstream(session, key, data, cred_cert, raw_frame, settings, cancel)
+                .await;
+        };
         let (details, cert_expired) = self
             .describe(session, &info, &data, cred_cert, &settings)
             .await;
@@ -756,6 +873,104 @@ impl Agent {
         dialog.close().await;
         self.leave_to_finish(job, reservation, touch_started);
         Err(Refusal::Cancelled(reason))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_sign_upstream(
+        &self,
+        session: &Session,
+        key: KeyData,
+        data: Vec<u8>,
+        cred_cert: Option<UserCertInfo>,
+        raw_frame: Bytes,
+        settings: Settings,
+        cancel: CancellationToken,
+    ) -> Result<Signature, Refusal> {
+        if settings.upstream.is_off() {
+            return Err(TokenError::UnknownKey.into());
+        }
+        let upstream_ids = settings.upstream.identities().await;
+        let matched = upstream_ids.into_iter().find(|id| match &id.credential {
+            PublicCredential::Key(k) => k == &key,
+            PublicCredential::Cert(c) => c.public_key() == &key,
+        });
+        let Some(matched) = matched else {
+            return Err(TokenError::UnknownKey.into());
+        };
+        let comment = if matched.comment.is_empty() {
+            "other agent key".to_owned()
+        } else {
+            matched.comment
+        };
+        let info = KeyInfo {
+            key,
+            comment,
+            touch: TouchPolicy::Never,
+        };
+        let (details, cert_expired) = self
+            .describe(session, &info, &data, cred_cert, &settings)
+            .await;
+        log::info!(
+            "upstream signature requested: {}",
+            prompt::summary(&details)
+        );
+        if cert_expired {
+            return Err(Refusal::Policy("the user certificate has expired"));
+        }
+        if let Some(reason) = refused(&settings, &details.target) {
+            return Err(Refusal::Policy(reason));
+        }
+        if let Some(reason) = self.denied_or_snoozed(&settings, &details) {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            return Err(Refusal::Policy(reason));
+        }
+
+        if settings.upstream.confirm.needed(details.forwarded) {
+            let _reservation = tokio::select! {
+                guard = self.signing.clone().lock_owned() => guard,
+                _ = cancel.cancelled() => return Err(Refusal::Cancelled("the client went away")),
+            };
+            let current = self.settings();
+            if let Some(reason) = self.denied_or_snoozed(&current, &details) {
+                self.denied_count.fetch_add(1, Ordering::Relaxed);
+                return Err(Refusal::Policy(reason));
+            }
+            let Some(dialog) = current.upstream.confirm_dialog.as_ref() else {
+                return Err(Refusal::Policy("no confirmation dialog is configured"));
+            };
+            let text = prompt::render_confirm(&details);
+            match dialog.confirm(&text, cancel.clone()).await {
+                Ok(ConfirmOutcome::Allowed) => {}
+                Ok(ConfirmOutcome::Snoozed) => {
+                    self.record_snooze(&details);
+                    return Err(Refusal::Cancelled("snoozed for 15 minutes"));
+                }
+                Ok(ConfirmOutcome::Cancelled) => {
+                    return Err(Refusal::Cancelled("dismissed in the dialog"));
+                }
+                Err(e) => {
+                    if current.refuse.contains(&Refuse::NoDialog) {
+                        log::warn!("upstream confirmation dialog could not be shown: {e}");
+                        return Err(Refusal::Cancelled(
+                            "the confirmation dialog could not be shown",
+                        ));
+                    }
+                    log::warn!("upstream confirmation dialog could not be shown, continuing: {e}");
+                }
+            }
+        }
+
+        let reply = settings
+            .upstream
+            .roundtrip(&raw_frame)
+            .await
+            .map_err(|e| Refusal::Token(TokenError::Device(format!("upstream agent: {e}"))))?;
+        match Response::decode(&mut reply.as_slice()) {
+            Ok(Response::SignResponse(sig)) => Ok(sig),
+            _ => Err(Refusal::Token(TokenError::Device(
+                "upstream agent refused the signature".into(),
+            ))),
+        }
     }
 
     /// Checks static `[[policy.deny]]` rules and active 15-minute snoozes.
@@ -1060,6 +1275,7 @@ impl Session {
 
 enum DecodedRequest {
     Sign(SignPayload),
+    Confirm(Vec<u8>),
     Other(Request),
 }
 
@@ -1484,23 +1700,37 @@ pub fn listen(listener: std::os::unix::net::UnixListener) -> io::Result<UnixList
     UnixListener::from_std(listener)
 }
 
-/// Bridges a local Unix socket (for example inside WSL2) to a remote agent
-/// reached through `relay` (such as `npiperelay.exe`), handling `tag@yubihelper`
-/// locally for real Linux `ssh` PIDs and forwarding both the process chain and
-/// terminal emoji mark via `client-info@yubihelper`.
+/// Options for `yubihelper bridge`.
 #[cfg(unix)]
-pub async fn serve_bridge(
-    listener: UnixListener,
-    relay: Arc<Vec<std::ffi::OsString>>,
-) -> io::Result<()> {
+#[derive(Clone, Debug)]
+pub struct BridgeOptions {
+    pub relay: Vec<std::ffi::OsString>,
+    /// Optional local Unix SSH agent (e.g. WSL `~/.ssh/agent.sock`) whose keys
+    /// are offered alongside the host YubiKey, with confirmation dialogs shown
+    /// on the host desktop via `confirm@yubihelper`.
+    pub fallback_agent: Option<PathBuf>,
+    pub confirm: upstream::Confirm,
+    pub known_hosts: Vec<PathBuf>,
+    pub ssh_configs: Vec<PathBuf>,
+    pub resolve_with_ssh: bool,
+    pub lang: Lang,
+}
+
+/// Bridges a local Unix socket (for example inside WSL2) to a remote agent
+/// reached through `options.relay` (such as `npiperelay.exe`), handling
+/// `tag@yubihelper` locally for real Linux `ssh` PIDs, forwarding both the
+/// process chain and terminal emoji mark via `client-info@yubihelper`, and
+/// optionally multiplexing a local fallback SSH agent.
+#[cfg(unix)]
+pub async fn serve_bridge(listener: UnixListener, options: Arc<BridgeOptions>) -> io::Result<()> {
     let marks: Arc<std::sync::Mutex<Marks>> = Arc::default();
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                let relay = relay.clone();
+                let options = options.clone();
                 let marks = marks.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = bridge_connection(stream, &relay, &marks).await {
+                    if let Err(e) = bridge_connection(stream, &options, &marks).await {
                         log::debug!("bridge connection ended: {e}");
                     }
                 });
@@ -1516,7 +1746,7 @@ pub async fn serve_bridge(
 #[cfg(unix)]
 async fn bridge_connection(
     mut stream: UnixStream,
-    relay: &[std::ffi::OsString],
+    options: &BridgeOptions,
     marks: &Arc<std::sync::Mutex<Marks>>,
 ) -> io::Result<()> {
     use std::process::Stdio;
@@ -1572,10 +1802,10 @@ async fn bridge_connection(
                     out.extend_from_slice(&body);
                     out
                 }
-                _ => vec![5u8], // SSH_AGENT_FAILURE
+                _ => vec![AGENT_FAILURE],
             }
         } else {
-            vec![5u8]
+            vec![AGENT_FAILURE]
         };
         stream
             .write_all(&(reply.len() as u32).to_be_bytes())
@@ -1593,7 +1823,8 @@ async fn bridge_connection(
     };
     let mark = locked(marks).of(client_id);
 
-    let (program, args) = relay
+    let (program, args) = options
+        .relay
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty relay command"))?;
     let mut child = tokio::process::Command::new(program)
@@ -1654,7 +1885,23 @@ async fn bridge_connection(
         }
     }
 
-    // Forward the first frame we already read before streaming the rest.
+    if let Some(fallback_path) = &options.fallback_agent {
+        let res = bridge_multiplex(
+            stream,
+            first_frame,
+            child_stdin,
+            child_stdout,
+            fallback_path,
+            options,
+            chain,
+            mark,
+        )
+        .await;
+        let _ = child.wait().await;
+        return res;
+    }
+
+    // Fast transparent byte-proxy path when no local fallback agent is configured.
     child_stdin.write_all(&first_len_buf).await?;
     child_stdin.write_all(&first_frame).await?;
     child_stdin.flush().await?;
@@ -1671,6 +1918,380 @@ async fn bridge_connection(
     tokio::join!(to_remote, to_client);
     let _ = child.wait().await;
     Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn bridge_multiplex(
+    stream: UnixStream,
+    first_frame: Vec<u8>,
+    mut remote_stdin: tokio::process::ChildStdin,
+    mut remote_stdout: tokio::process::ChildStdout,
+    fallback_path: &Path,
+    options: &BridgeOptions,
+    chain: Vec<Process>,
+    mark: tags::Mark,
+) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn remote_roundtrip(
+        stdin: &mut tokio::process::ChildStdin,
+        stdout: &mut tokio::process::ChildStdout,
+        frame: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        stdin.write_all(&(frame.len() as u32).to_be_bytes()).await?;
+        stdin.write_all(frame).await?;
+        stdin.flush().await?;
+        let mut len_buf = [0u8; 4];
+        stdout.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_MESSAGE_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid remote agent response length",
+            ));
+        }
+        let mut reply = vec![0u8; len];
+        stdout.read_exact(&mut reply).await?;
+        Ok(reply)
+    }
+
+    let mut codec = LengthDelimitedCodec::new();
+    codec.set_max_frame_length(MAX_MESSAGE_LEN);
+    let mut frames = Framed::new(stream, codec);
+    let mut pending_first = Some(first_frame);
+    let mut session = Session {
+        peer_pid: None,
+        relayed_chain: Some(chain.clone()),
+        relayed_mark: Some(mark.clone()),
+        binds: Vec::new(),
+    };
+    let mut remote_keys: Vec<KeyData> = Vec::new();
+    let mut fallback_ids: Vec<Identity> = Vec::new();
+
+    loop {
+        let frame = match pending_first.take() {
+            Some(f) => f,
+            None => match frames.next().await {
+                Some(Ok(f)) => f.to_vec(),
+                _ => break,
+            },
+        };
+        let Some(&msg_type) = frame.first() else {
+            break;
+        };
+
+        let reply: Vec<u8> = match msg_type {
+            AGENTC_REQUEST_IDENTITIES => {
+                let mut merged = Vec::new();
+                remote_keys.clear();
+                if let Ok(r_bytes) =
+                    remote_roundtrip(&mut remote_stdin, &mut remote_stdout, &frame).await
+                    && let Ok(Response::IdentitiesAnswer(ids)) =
+                        Response::decode(&mut r_bytes.as_slice())
+                {
+                    for id in ids {
+                        match &id.credential {
+                            PublicCredential::Key(k) => remote_keys.push(k.clone()),
+                            PublicCredential::Cert(c) => remote_keys.push(c.public_key().clone()),
+                        }
+                        merged.push(id);
+                    }
+                }
+                fallback_ids.clear();
+                if let Ok(f_bytes) = upstream::roundtrip_socket(fallback_path, &frame).await
+                    && let Ok(Response::IdentitiesAnswer(ids)) =
+                        Response::decode(&mut f_bytes.as_slice())
+                {
+                    for id in ids {
+                        fallback_ids.push(id.clone());
+                        if !merged.iter().any(|m| m.credential == id.credential) {
+                            merged.push(id);
+                        }
+                    }
+                }
+                let mut out = Vec::new();
+                if Response::IdentitiesAnswer(merged).encode(&mut out).is_ok() {
+                    out
+                } else {
+                    vec![AGENT_FAILURE]
+                }
+            }
+            AGENTC_ADD_IDENTITY
+            | AGENTC_REMOVE_IDENTITY
+            | AGENTC_LOCK
+            | AGENTC_UNLOCK
+            | AGENTC_ADD_ID_CONSTRAINED => {
+                if session.is_forwarded() {
+                    vec![AGENT_FAILURE]
+                } else {
+                    let sensitive = Zeroizing::new(frame);
+                    upstream::roundtrip_socket(fallback_path, &sensitive)
+                        .await
+                        .unwrap_or_else(|_| vec![AGENT_FAILURE])
+                }
+            }
+            AGENTC_REMOVE_ALL_IDENTITIES => {
+                let r = remote_roundtrip(&mut remote_stdin, &mut remote_stdout, &frame)
+                    .await
+                    .unwrap_or_else(|_| vec![AGENT_FAILURE]);
+                if !session.is_forwarded() {
+                    let _ = upstream::roundtrip_socket(fallback_path, &frame).await;
+                }
+                r
+            }
+            AGENTC_SIGN_REQUEST => {
+                let decoded_sign = match Request::decode(&mut frame.as_slice()) {
+                    Ok(Request::SignRequest(req)) => Some(SignPayload::Credential {
+                        credential: req.credential,
+                        data: req.data,
+                        flags: req.flags,
+                    }),
+                    _ => decode_sign_request_fallback(&frame),
+                };
+                let key_opt = decoded_sign.as_ref().map(|s| match s {
+                    SignPayload::Credential {
+                        credential: PublicCredential::Key(k),
+                        ..
+                    } => k.clone(),
+                    SignPayload::Credential {
+                        credential: PublicCredential::Cert(c),
+                        ..
+                    } => c.public_key().clone(),
+                    SignPayload::UserCertKey { key, .. } => key.clone(),
+                });
+                let use_fallback = match &key_opt {
+                    Some(k) if remote_keys.contains(k) => false,
+                    Some(k) => {
+                        if fallback_ids.is_empty()
+                            && let Ok(f_bytes) = upstream::roundtrip_socket(
+                                fallback_path,
+                                &[AGENTC_REQUEST_IDENTITIES],
+                            )
+                            .await
+                            && let Ok(Response::IdentitiesAnswer(ids)) =
+                                Response::decode(&mut f_bytes.as_slice())
+                        {
+                            fallback_ids = ids;
+                        }
+                        fallback_ids.iter().any(|id| match &id.credential {
+                            PublicCredential::Key(fk) => fk == k,
+                            PublicCredential::Cert(fc) => fc.public_key() == k,
+                        })
+                    }
+                    None => false,
+                };
+
+                if !use_fallback {
+                    remote_roundtrip(&mut remote_stdin, &mut remote_stdout, &frame).await?
+                } else {
+                    let mut allowed = true;
+                    if options.confirm.needed(session.is_forwarded())
+                        && let (Some(k), Some(sign_req)) = (&key_opt, &decoded_sign)
+                    {
+                        let (data, cred_cert) = match sign_req {
+                            SignPayload::Credential {
+                                credential: PublicCredential::Cert(c),
+                                data,
+                                ..
+                            } => (data.as_slice(), UserCertInfo::from_certificate(c)),
+                            SignPayload::Credential { data, .. } => (data.as_slice(), None),
+                            SignPayload::UserCertKey { cert, data, .. } => {
+                                (data.as_slice(), Some(cert.clone()))
+                            }
+                        };
+                        let comment = fallback_ids
+                            .iter()
+                            .find(|id| match &id.credential {
+                                PublicCredential::Key(fk) => fk == k,
+                                PublicCredential::Cert(fc) => fc.public_key() == k,
+                            })
+                            .map(|id| id.comment.clone())
+                            .filter(|c| !c.is_empty())
+                            .unwrap_or_else(|| "local ssh-agent key".to_owned());
+                        let details = bridge_describe_fallback(
+                            &session,
+                            k,
+                            &comment,
+                            data,
+                            cred_cert,
+                            options,
+                            &chain,
+                            mark.clone(),
+                        )
+                        .await;
+                        let text = prompt::render_confirm(&details);
+                        let payload = tags::encode_confirm_request(&text);
+                        let mut ext_msg = vec![tags::AGENTC_EXTENSION];
+                        ext_msg.extend_from_slice(
+                            &(tags::CONFIRM_EXTENSION.len() as u32).to_be_bytes(),
+                        );
+                        ext_msg.extend_from_slice(tags::CONFIRM_EXTENSION.as_bytes());
+                        ext_msg.extend_from_slice(&payload);
+                        let confirm_reply =
+                            remote_roundtrip(&mut remote_stdin, &mut remote_stdout, &ext_msg)
+                                .await
+                                .unwrap_or_else(|_| vec![AGENT_FAILURE]);
+                        allowed = confirm_reply == [AGENT_SUCCESS];
+                    }
+                    if allowed {
+                        upstream::roundtrip_socket(fallback_path, &frame)
+                            .await
+                            .unwrap_or_else(|_| vec![AGENT_FAILURE])
+                    } else {
+                        vec![AGENT_FAILURE]
+                    }
+                }
+            }
+            _ => {
+                // Track session-bind locally so fallback confirmation dialogs show
+                // the verified host key and forwarded flag.
+                if let Ok(Request::Extension(ext)) = Request::decode(&mut frame.as_slice())
+                    && ext.name == SESSION_BIND
+                {
+                    let _ = bind_session(&mut session, &ext);
+                }
+                remote_roundtrip(&mut remote_stdin, &mut remote_stdout, &frame).await?
+            }
+        };
+
+        if frames.send(Bytes::from(reply)).await.is_err() {
+            break;
+        }
+    }
+    let _ = remote_stdin.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn bridge_describe_fallback(
+    session: &Session,
+    key: &KeyData,
+    comment: &str,
+    data: &[u8],
+    cred_cert: Option<UserCertInfo>,
+    options: &BridgeOptions,
+    chain: &[Process],
+    mark: tags::Mark,
+) -> Details {
+    let mut user_cert = cred_cert;
+    let target = match request::purpose(data) {
+        Purpose::UserAuth {
+            user,
+            session_id,
+            host_key,
+            user_cert: req_cert,
+        } => {
+            if user_cert.is_none() {
+                user_cert = req_cert.map(|c| *c);
+            }
+            let host_is_signed = host_key.is_some();
+            let host = bridge_resolve_host(session, &session_id, host_key, chain, options).await;
+            Target::Login {
+                user,
+                host,
+                host_is_signed,
+            }
+        }
+        Purpose::SshSig { namespace } => Target::Signature { namespace },
+        Purpose::Unknown => Target::Other { len: data.len() },
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let cert = user_cert.map(|c| CertDetails {
+        principals: c.principals.clone(),
+        remaining: c.remaining_at(now),
+    });
+    let via_destination = if matches!(target, Target::Login { .. })
+        && chain
+            .first()
+            .is_some_and(|p| hosts::extract_w_target(&p.cmdline).is_some())
+    {
+        let ssh_configs = options.ssh_configs.clone();
+        let known_hosts = options.known_hosts.clone();
+        let chain_clone = chain.to_vec();
+        spawn_blocking(move || {
+            let config_hosts = SshConfigHosts::load(&ssh_configs, &known_hosts);
+            hosts::jump_destination(&chain_clone, &config_hosts)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    Details {
+        key: comment.to_owned(),
+        key_fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+        cert,
+        via_destination,
+        chain: chain.to_vec(),
+        target,
+        forwarded: session.is_forwarded(),
+        touch_timeout: DEFAULT_TOUCH_TIMEOUT,
+        mark,
+        lang: options.lang,
+    }
+}
+
+#[cfg(unix)]
+async fn bridge_resolve_host(
+    session: &Session,
+    session_id: &[u8],
+    signed: Option<HostKey>,
+    chain: &[Process],
+    options: &BridgeOptions,
+) -> Host {
+    let host_key = match (session.binds.last(), signed) {
+        (Some(bind), _) if bind.session_id != session_id => return Host::Mismatch,
+        (Some(bind), Some(signed)) if bind.host != signed => return Host::Mismatch,
+        (Some(_), None) if session.is_forwarded() => return Host::Mismatch,
+        (Some(bind), None) => bind.host.clone(),
+        (_, Some(signed)) => signed,
+        (None, None) => return Host::Unbound,
+    };
+    let files = options.known_hosts.clone();
+    let known = spawn_blocking(move || HostKeys::load(&files))
+        .await
+        .unwrap_or_else(|_| HostKeys::load(&[]));
+    let fingerprint = |key: &KeyData| key.fingerprint(HashAlg::Sha256).to_string();
+    let key = match &host_key.identity {
+        HostIdentity::Key(k) => k,
+        HostIdentity::Certificate(c) => &c.public_key,
+    };
+    let target = chain
+        .first()
+        .map(|client| ClientTarget::from_cmdline(&client.cmdline))
+        .unwrap_or_default();
+    let mut candidates = target.candidates();
+    let ssh_configs = options.ssh_configs.clone();
+    let known_hosts = options.known_hosts.clone();
+    let config_hosts = spawn_blocking(move || SshConfigHosts::load(&ssh_configs, &known_hosts))
+        .await
+        .unwrap_or_default();
+    let mut found = known.lookup(key, &candidates);
+    if found == HostMatch::KnownHashed {
+        candidates.extend(config_hosts.candidates().iter().cloned());
+        found = known.lookup(key, &candidates);
+    }
+    if found == HostMatch::KnownHashed && options.resolve_with_ssh {
+        candidates.extend(target.resolved_candidates().await);
+        found = known.lookup(key, &candidates);
+    }
+    match found {
+        HostMatch::Named(names) => Host::Named {
+            names: config_hosts.enrich(&names),
+            fingerprint: fingerprint(key),
+        },
+        HostMatch::KnownHashed => Host::KnownHashed {
+            fingerprint: fingerprint(key),
+        },
+        HostMatch::Unknown => Host::NotKnown {
+            fingerprint: fingerprint(key),
+        },
+    }
 }
 
 #[cfg(unix)]
@@ -1968,6 +2589,7 @@ mod tests {
                 certificates: Vec::new(),
                 resolve_with_ssh: false,
                 lang: Lang::En,
+                upstream: Upstream::off(),
             },
         );
         let child = locked(&agent.session_cancel).child_token();
@@ -2080,6 +2702,7 @@ mod tests {
                 certificates: Vec::new(),
                 resolve_with_ssh: false,
                 lang: Lang::En,
+                upstream: Upstream::off(),
             },
         );
         let server = tokio::spawn(agent.serve(listener));

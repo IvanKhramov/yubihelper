@@ -1,11 +1,11 @@
 {
-    "version": "0.5.0",
+    "version": "0.6.0",
     "description": "SSH agent for YubiKey PIV keys with a touch prompt that shows who is asking",
     "homepage": "https://github.com/IvanKhramov/yubihelper",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/IvanKhramov/yubihelper/releases/download/v0.5.0/yubihelper-x86_64-windows.exe#/yubihelper.exe"
+            "url": "https://github.com/IvanKhramov/yubihelper/releases/download/v0.6.0/yubihelper-x86_64-windows.exe#/yubihelper.exe"
         }
     },
     "bin": "yubihelper.exe",

@@ -10,16 +10,20 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::{Arc, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WNDCLASSW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HICON, ICONINFO, IDI_APPLICATION,
+    LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -104,6 +108,70 @@ unsafe fn show_menu(hwnd: HWND) {
     }
 }
 
+/// Builds a 32x32 Win32 HICON from the procedural RGBA icon.
+unsafe fn build_tray_icon() -> HICON {
+    const SIZE: i32 = 32;
+    let rgba = crate::icon::rgba(SIZE as u32);
+    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = SIZE;
+    // Negative height selects a top-down DIB matching `icon::rgba`'s row order.
+    bmi.bmiHeader.biHeight = -SIZE;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let color_bmp = unsafe {
+        CreateDIBSection(
+            std::ptr::null_mut(),
+            &raw const bmi,
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if color_bmp.is_null() || bits.is_null() {
+        return unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+    }
+    // Windows 32-bit DIBs expect premultiplied BGRA.
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), (SIZE * SIZE * 4) as usize) };
+    for (src_px, dst_px) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = u16::from(src_px[3]);
+        dst_px[0] = ((u16::from(src_px[2]) * a) / 255) as u8;
+        dst_px[1] = ((u16::from(src_px[1]) * a) / 255) as u8;
+        dst_px[2] = ((u16::from(src_px[0]) * a) / 255) as u8;
+        dst_px[3] = src_px[3];
+    }
+    let mask_bmp = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, std::ptr::null()) };
+    let info = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    let hicon = unsafe { CreateIconIndirect(&raw const info) };
+    unsafe {
+        DeleteObject(color_bmp);
+        if !mask_bmp.is_null() {
+            DeleteObject(mask_bmp);
+        }
+    }
+    if hicon.is_null() {
+        unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) }
+    } else {
+        hicon
+    }
+}
+
 /// Starts the Windows system tray icon on a dedicated Win32 message thread.
 pub fn start(callbacks: TrayCallbacks) {
     if CALLBACKS.set(callbacks).is_err() {
@@ -147,18 +215,20 @@ pub fn start(callbacks: TrayCallbacks) {
                     log::debug!("tray: failed to create window");
                     return;
                 }
+                let custom_icon = build_tray_icon();
                 let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
                 nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
                 nid.hWnd = hwnd;
                 nid.uID = 1;
                 nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAY;
-                nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+                nid.hIcon = custom_icon;
                 let tip = wide("yubihelper SSH agent");
                 let copy_len = tip.len().min(nid.szTip.len());
                 nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
                 if Shell_NotifyIconW(NIM_ADD, &raw const nid) == 0 {
                     log::debug!("tray: Shell_NotifyIconW(NIM_ADD) failed");
+                    DestroyIcon(custom_icon);
                     return;
                 }
                 let mut msg: MSG = std::mem::zeroed();
@@ -166,6 +236,7 @@ pub fn start(callbacks: TrayCallbacks) {
                     DispatchMessageW(&raw const msg);
                 }
                 Shell_NotifyIconW(NIM_DELETE, &raw const nid);
+                DestroyIcon(custom_icon);
             }
         });
 }
