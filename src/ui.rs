@@ -74,6 +74,9 @@ pub struct View {
     pub mark: Option<String>,
     /// The language of the buttons; the text comes as it is.
     pub lang: Lang,
+    /// When true on `Kind::Confirm`, touching the YubiKey also approves the
+    /// signature: the window stays non-activating and shows a live countdown bar.
+    pub touch_confirm: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -287,11 +290,21 @@ impl Summary {
             .as_deref()
             .map(|who| compact_caller(who, &parents, git.is_some()));
 
+        if view.kind == Kind::Confirm && view.touch_confirm && timeout.is_none() {
+            let unit = if view.lang == Lang::Ru { "с" } else { "s" };
+            timeout = Some((15, unit));
+        }
         let timeout_hint = timeout.map(|(total, unit)| match remaining_secs {
             Some(rem) => format!("{} {unit}", rem.ceil().max(0.0) as u64),
             None => format!("~{total} {unit}"),
         });
-        let heading = compact_heading(view.kind, view.lang, raw_heading, timeout_hint.as_deref());
+        let heading = compact_heading(
+            view.kind,
+            view.lang,
+            view.touch_confirm,
+            raw_heading,
+            timeout_hint.as_deref(),
+        );
         let meta = match (who, key) {
             (Some(w), Some(k)) => Some(format!("{w}  |  {k}")),
             (Some(w), None) => Some(w),
@@ -385,7 +398,13 @@ fn extract_timeout_from_body(body: &str) -> Option<u64> {
         .find_map(|line| extract_timeout(line.trim()).map(|(secs, _)| secs))
 }
 
-fn compact_heading(kind: Kind, lang: Lang, raw: &str, timeout: Option<&str>) -> String {
+fn compact_heading(
+    kind: Kind,
+    lang: Lang,
+    touch_confirm: bool,
+    raw: &str,
+    timeout: Option<&str>,
+) -> String {
     let base = match kind {
         Kind::Touch => {
             if Lang::ALL.iter().any(|l| raw == l.texts().touch_heading) {
@@ -412,7 +431,13 @@ fn compact_heading(kind: Kind, lang: Lang, raw: &str, timeout: Option<&str>) -> 
                 raw
             }
         }
-        Kind::Confirm => raw,
+        Kind::Confirm => {
+            if touch_confirm {
+                lang.texts().confirm_touch_heading
+            } else {
+                raw
+            }
+        }
     };
     match timeout {
         Some(hint) => format!("{base} ({hint})"),
@@ -524,8 +549,12 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
     let window = ui.max_rect();
     let texts = view.lang.texts();
     let title = title_bar(ui, view, state, accent);
-    let bar_height = if view.kind == Kind::Touch
-        && let Some(total) = summary.timeout_secs.filter(|&s| s > 0)
+    let total_bar_secs = summary
+        .timeout_secs
+        .or_else(|| (view.kind == Kind::Confirm && view.touch_confirm).then_some(15));
+    let bar_height = if (view.kind == Kind::Touch
+        || (view.kind == Kind::Confirm && view.touch_confirm))
+        && let Some(total) = total_bar_secs.filter(|&s| s > 0)
     {
         let frac = state
             .remaining_secs
@@ -901,7 +930,8 @@ struct App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.view.kind == Kind::Touch
+        if (self.view.kind == Kind::Touch
+            || (self.view.kind == Kind::Confirm && self.view.touch_confirm))
             && let Some(total) = self.timeout_secs
         {
             let elapsed = self.started.elapsed().as_secs_f32();
@@ -931,7 +961,10 @@ impl eframe::App for App {
             *locked(&self.result) = Some(outcome);
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        let next_tick = if self.view.kind == Kind::Touch && self.timeout_secs.is_some() {
+        let next_tick = if (self.view.kind == Kind::Touch
+            || (self.view.kind == Kind::Confirm && self.view.touch_confirm))
+            && self.timeout_secs.is_some()
+        {
             COUNTDOWN_TICK
         } else {
             Duration::from_secs(1)
@@ -944,7 +977,13 @@ impl eframe::App for App {
 pub fn run(title: &str, view: View) -> Result<Outcome, String> {
     let result = Arc::new(Mutex::new(None));
     let fonts = fonts();
-    let timeout_secs = extract_timeout_from_body(&view.body);
+    let timeout_secs = extract_timeout_from_body(&view.body)
+        .or_else(|| (view.kind == Kind::Confirm && view.touch_confirm).then_some(15));
+    let activate_window = match view.kind {
+        Kind::Pin => true,
+        Kind::Touch => false,
+        Kind::Confirm => !view.touch_confirm,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
@@ -959,10 +998,9 @@ pub fn run(title: &str, view: View) -> Result<Outcome, String> {
             // The dialog draws its own title bar, see `title_bar`.
             .with_decorations(false)
             .with_always_on_top()
-            // Do not steal keyboard focus for touch-only notifications; PIN
-            // and upstream confirmation dialogs stay active so the user can
-            // type or press Enter/Escape immediately.
-            .with_active(view.kind != Kind::Touch),
+            // Do not steal keyboard focus for touch-only or touch-confirm
+            // prompts; PIN and click-only confirmation dialogs stay active.
+            .with_active(activate_window),
         ..Default::default()
     };
     let app = App {

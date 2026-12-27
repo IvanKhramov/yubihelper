@@ -83,6 +83,9 @@ impl Confirm {
 pub struct Upstream {
     pub source: Source,
     pub confirm: Confirm,
+    /// Allow confirming an upstream signature by touching the YubiKey in
+    /// addition to clicking "Allow".
+    pub touch_confirm: bool,
     /// This agent's own socket/pipe path so we never connect back to ourselves.
     pub own_socket: Option<PathBuf>,
     /// Dialog shown to confirm upstream signatures (`yubihelper dialog confirm`).
@@ -94,6 +97,7 @@ impl Upstream {
         Self {
             source: Source::Off,
             confirm: Confirm::default(),
+            touch_confirm: false,
             own_socket: None,
             confirm_dialog: None,
         }
@@ -299,6 +303,7 @@ mod tests {
         let up = Upstream {
             source: Source::Socket(sock.clone()),
             confirm: Confirm::Always,
+            touch_confirm: false,
             own_socket: Some(sock),
             confirm_dialog: None,
         };

@@ -36,8 +36,12 @@ a physical touch cannot.
   Keep using keys from `ssh-agent`, macOS Keychain, GNOME Keyring, Windows
   `openssh-ssh-agent`, or a local WSL2 `ssh-agent` behind a single
   `SSH_AUTH_SOCK`. `ssh-add` forwards transparently (without decoding private
-  keys), and software keys show an **Allow / Cancel** confirmation dialog
-  (`confirm = "always" | "forwarded" | "never"`).
+  keys), and software keys show a confirmation dialog
+  (`confirm = "always" | "forwarded" | "never"`) that you can approve either by
+  clicking **Allow** or simply **touching the YubiKey** (`touch_confirm = true`,
+  without stealing window focus). Optionally dedicate a pinless PIV slot
+  (`touch_confirm_slot = "9e"`) so touch-to-confirm works even before your PIV
+  PIN is cached.
 - **Tames noisy IDE / background Git polls.** Silence repetitive background
   `git fetch` / `ls-remote` requests with `[[policy.deny]]` rules or click
   **Mute 15m** in the dialog (`ssh-add -D` clears mutes). Never applies to

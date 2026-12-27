@@ -282,7 +282,8 @@ fn token(config: &Config, life: Option<PinLife>) -> anyhow::Result<PivToken> {
         config.allowed_serials().as_deref(),
         config.slots.as_deref(),
         PinCache::new(ttl),
-    )?)
+    )?
+    .with_touch_confirm_slot(config.upstream.touch_confirm_slot.as_deref())?)
 }
 
 fn print_keys(config: &Config) -> anyhow::Result<()> {
@@ -330,6 +331,7 @@ fn show_dialog(kind: DialogKind) -> i32 {
         // The language of the text when the agent names it; a dialog started
         // by hand goes by its own environment.
         lang: Lang::from_locale(&text("YKH_LANG")).unwrap_or_else(Lang::from_env),
+        touch_confirm: text("YKH_TOUCH_CONFIRM") == "1",
     };
     match ui::run(&text("YKH_TITLE"), view) {
         Ok(ui::Outcome::Pin(pin)) => {
@@ -397,6 +399,7 @@ fn agent_settings(config: &Config, lang: Lang, own_socket: Option<PathBuf>) -> S
         upstream: Upstream {
             source: config.upstream_source(),
             confirm: config.upstream.confirm,
+            touch_confirm: config.upstream.touch_confirm,
             own_socket,
             confirm_dialog: Dialog::builtin_confirm(),
         },

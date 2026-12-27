@@ -45,6 +45,10 @@ struct SoftToken {
     busy: AtomicBool,
     overlaps: AtomicUsize,
     signatures: AtomicUsize,
+    /// When set, `can_touch_confirm()` returns true and `wait_for_touch()`
+    /// resolves after this delay.
+    touch_confirm_wait: Option<Duration>,
+    touch_confirms: AtomicUsize,
 }
 
 impl Token for SoftToken {
@@ -54,6 +58,25 @@ impl Token for SoftToken {
             comment: KEY_COMMENT.to_string(),
             touch: self.touch,
         }])
+    }
+
+    fn can_touch_confirm(&self) -> bool {
+        self.touch_confirm_wait.is_some()
+    }
+
+    fn wait_for_touch(&self, proceed: &mut dyn FnMut() -> bool) -> Result<bool, TokenError> {
+        let Some(delay) = self.touch_confirm_wait else {
+            return Ok(false);
+        };
+        if !proceed() {
+            return Err(TokenError::Abandoned);
+        }
+        std::thread::sleep(delay);
+        if self.never_touched.load(Ordering::SeqCst) {
+            return Err(TokenError::NotTouched);
+        }
+        self.touch_confirms.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
     }
 
     fn sign(
@@ -180,6 +203,8 @@ impl Harness {
             busy: AtomicBool::new(false),
             overlaps: AtomicUsize::new(0),
             signatures: AtomicUsize::new(0),
+            touch_confirm_wait: None,
+            touch_confirms: AtomicUsize::new(0),
         });
         // From here on the private key exists only inside the token.
         std::fs::remove_file(path("key")).unwrap();
@@ -2009,6 +2034,8 @@ async fn require_touch_always_hides_non_always_keys() {
         busy: AtomicBool::new(false),
         overlaps: AtomicUsize::new(0),
         signatures: AtomicUsize::new(0),
+        touch_confirm_wait: None,
+        touch_confirms: AtomicUsize::new(0),
     });
     std::fs::remove_file(path("key")).unwrap();
     let socket = path("agent.sock");
@@ -2121,6 +2148,8 @@ async fn static_deny_rule_and_snooze_block_background_git_fetch() {
         busy: AtomicBool::new(false),
         overlaps: AtomicUsize::new(0),
         signatures: AtomicUsize::new(0),
+        touch_confirm_wait: None,
+        touch_confirms: AtomicUsize::new(0),
     });
 
     // Dialog returns EXIT_SNOOZE (2) and records each launch in `snooze-shown.<pid>`.
@@ -2337,6 +2366,8 @@ async fn query_status_reload_and_unknown_extensions_work() {
         busy: AtomicBool::new(false),
         overlaps: AtomicUsize::new(0),
         signatures: AtomicUsize::new(0),
+        touch_confirm_wait: None,
+        touch_confirms: AtomicUsize::new(0),
     });
 
     let cfg_path = path("config.toml");
@@ -2478,6 +2509,8 @@ async fn upstream_agent_keys_are_listed_confirmed_and_forwarded() {
         busy: AtomicBool::new(false),
         overlaps: AtomicUsize::new(0),
         signatures: AtomicUsize::new(0),
+        touch_confirm_wait: None,
+        touch_confirms: AtomicUsize::new(0),
     });
 
     // Start a real `ssh-agent` as the upstream agent.
@@ -2522,6 +2555,7 @@ async fn upstream_agent_keys_are_listed_confirmed_and_forwarded() {
         upstream: Upstream {
             source: Source::Socket(up_sock.clone()),
             confirm: Confirm::Always,
+            touch_confirm: false,
             own_socket: Some(socket.clone()),
             confirm_dialog: Dialog::new(vec![
                 path("confirm-dialog").to_string_lossy().into_owned(),
@@ -2575,6 +2609,141 @@ async fn upstream_agent_keys_are_listed_confirmed_and_forwarded() {
         denied.is_err(),
         "cancelled confirm dialog must refuse upstream sign"
     );
+
+    let _ = up_agent.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upstream_signature_can_be_approved_by_yubikey_touch() {
+    use yubihelper::upstream::{Confirm, Source, Upstream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "yubikey-key", "-f"])
+        .arg(path("yk_key")))
+    .await
+    .unwrap();
+    run(Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "other-agent-key",
+            "-f",
+        ])
+        .arg(path("up_key")))
+    .await
+    .unwrap();
+
+    let yk_priv = PrivateKey::read_openssh_file(&path("yk_key")).unwrap();
+    std::fs::remove_file(path("yk_key")).unwrap();
+    let token = Arc::new(SoftToken {
+        key: yk_priv,
+        touch: TouchPolicy::Always,
+        pin_wait: Duration::ZERO,
+        touch_wait: Duration::ZERO,
+        never_touched: AtomicBool::new(false),
+        asks_for_pin: AtomicBool::new(false),
+        pins: std::sync::Mutex::new(Vec::new()),
+        busy: AtomicBool::new(false),
+        overlaps: AtomicUsize::new(0),
+        signatures: AtomicUsize::new(0),
+        touch_confirm_wait: Some(Duration::from_millis(200)),
+        touch_confirms: AtomicUsize::new(0),
+    });
+
+    let up_sock = path("upstream.sock");
+    let mut up_agent = Command::new("ssh-agent")
+        .args(["-D", "-a"])
+        .arg(&up_sock)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    eventually("upstream ssh-agent listens", || up_sock.exists()).await;
+
+    // Dialog stays open (user never clicks Allow); records YKH_TOUCH_CONFIRM and pid.
+    let confirm_script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$YKH_TOUCH_CONFIRM\" > '{dir}/touch_flag.'$$\nexec sleep 60\n",
+        dir = dir.path().display()
+    );
+    std::fs::write(path("confirm-dialog"), confirm_script).unwrap();
+    std::fs::set_permissions(
+        path("confirm-dialog"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let socket = path("agent.sock");
+    let listener = agent::bind(&socket).unwrap();
+    let settings = Settings {
+        refuse: vec![Refuse::NoDialog],
+        require_touch_always: false,
+        deny: Vec::new(),
+        dialog: None,
+        pin: PinEntry::builtin(),
+        touch_delay: Duration::ZERO,
+        known_hosts: Vec::new(),
+        ssh_configs: Vec::new(),
+        certificates: Vec::new(),
+        resolve_with_ssh: false,
+        lang: Lang::En,
+        upstream: Upstream {
+            source: Source::Socket(up_sock.clone()),
+            confirm: Confirm::Always,
+            touch_confirm: true,
+            own_socket: Some(socket.clone()),
+            confirm_dialog: Dialog::new(vec![
+                path("confirm-dialog").to_string_lossy().into_owned(),
+            ]),
+        },
+    };
+    tokio::spawn(Agent::new(token.clone(), settings).serve(listener));
+
+    run(Command::new("ssh-add")
+        .arg(path("up_key"))
+        .env("SSH_AUTH_SOCK", &socket))
+    .await
+    .expect("ssh-add forwards to upstream agent");
+
+    // Signing succeeds purely via YubiKey touch while the confirm dialog stays open.
+    std::fs::write(path("payload"), b"touch approved upstream").unwrap();
+    run(Command::new("ssh-keygen")
+        .args(["-Y", "sign", "-n", "test", "-f"])
+        .arg(path("up_key.pub"))
+        .arg(path("payload"))
+        .env("SSH_AUTH_SOCK", &socket))
+    .await
+    .expect("upstream signing approved by YubiKey touch");
+
+    assert_eq!(token.touch_confirms.load(Ordering::SeqCst), 1);
+    assert_eq!(token.signatures.load(Ordering::SeqCst), 0);
+
+    // The dialog received YKH_TOUCH_CONFIRM=1 and was closed by the agent after touch.
+    let mut recorded = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(pid_str) = name.strip_prefix("touch_flag.") {
+            let pid: u32 = pid_str.parse().unwrap();
+            let flag = std::fs::read_to_string(entry.path()).unwrap();
+            recorded.push((pid, flag.trim().to_owned()));
+        }
+    }
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].1, "1");
+    let dialog_pid = recorded[0].0;
+    eventually("confirm dialog closed after touch", || {
+        !process_is_alive(dialog_pid)
+    })
+    .await;
 
     let _ = up_agent.kill().await;
 }

@@ -235,6 +235,15 @@ require_touch_always = false  # when true, hide and refuse PIV slots without har
 socket = "auto"
 # Ask before signing with an upstream key: "always" (default), "forwarded", or "never".
 confirm = "always"
+# Allow approving upstream/fallback confirmation dialogs by physically touching
+# the YubiKey (without switching window focus). Uses `touch_confirm_slot`, any
+# pin=never + touch=always slot, or a touch=always slot whose PIN is already cached.
+touch_confirm = true
+# Optional dedicated PIV slot used solely as a pinless hardware touch button
+# (hidden from SSH key listing and signing). Example: slot 9e initialized with
+# `ykman piv keys generate --algorithm ECCP256 --pin-policy never --touch-policy always 9e pub.pem`
+# and `ykman piv certificates generate -s "CN=TouchConfirm" 9e pub.pem`.
+# touch_confirm_slot = "9e"
 
 # Optional: silently refuse repetitive background Git fetches from noisy tools
 # before prompting or blinking the YubiKey (never auto-approves anything).

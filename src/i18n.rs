@@ -97,6 +97,7 @@ pub struct Texts {
     pub title_confirm: &'static str,
     pub touch_heading: &'static str,
     pub confirm_heading: &'static str,
+    pub confirm_touch_heading: &'static str,
     /// `{secs}`.
     pub touch_timeout: &'static str,
     /// Starts a line that must stand out.
@@ -145,13 +146,14 @@ pub struct Texts {
 
 impl Texts {
     /// All of them, for checks that go over every text.
-    pub fn all(&self) -> [&'static str; 38] {
+    pub fn all(&self) -> [&'static str; 39] {
         [
             self.title_touch,
             self.title_pin,
             self.title_confirm,
             self.touch_heading,
             self.confirm_heading,
+            self.confirm_touch_heading,
             self.touch_timeout,
             self.warning,
             self.mark,
@@ -195,6 +197,7 @@ static EN: Texts = Texts {
     title_confirm: "SSH key: confirm",
     touch_heading: "Touch the key to allow the signature.",
     confirm_heading: "Allow this signature?",
+    confirm_touch_heading: "Touch YubiKey or click Allow",
     touch_timeout: "About {secs} s to touch. After \"Cancel\" the key stays busy until that time runs out.",
     warning: "WARNING",
     mark: "Mark:  ",
@@ -236,6 +239,7 @@ static RU: Texts = Texts {
     title_confirm: "SSH-ключ: подтверждение",
     touch_heading: "Коснись ключа, чтобы разрешить подпись.",
     confirm_heading: "Разрешить подпись?",
+    confirm_touch_heading: "Коснись YubiKey или нажми Разрешить",
     touch_timeout: "На касание около {secs} с. После «Отмены» ключ занят, пока это время не выйдет.",
     warning: "ВНИМАНИЕ",
     mark: "Метка: ",
@@ -277,6 +281,7 @@ static FI: Texts = Texts {
     title_confirm: "SSH-avain: vahvista",
     touch_heading: "Kosketa avainta salliaksesi allekirjoituksen.",
     confirm_heading: "Sallitaanko allekirjoitus?",
+    confirm_touch_heading: "Kosketa YubiKeytä tai paina Salli",
     touch_timeout: "Kosketukseen on aikaa noin {secs} s. Peruutuksen jälkeen avain on varattu, kunnes aika kuluu umpeen.",
     warning: "VAROITUS",
     mark: "Merkki: ",

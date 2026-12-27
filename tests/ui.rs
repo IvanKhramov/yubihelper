@@ -39,6 +39,7 @@ fn view(kind: Kind) -> View {
         .to_string(),
         mark: Some("🐢 🍌 🔑".to_string()),
         lang: Lang::Ru,
+        touch_confirm: false,
     }
 }
 
@@ -139,6 +140,7 @@ fn touch_dialog_offers_mute_15m_for_git_fetch_and_renders_cert() {
             body: fetch_body.to_string(),
             mark: None,
             lang: Lang::En,
+            touch_confirm: false,
         },
         [WIDTH, 420.0],
     );
@@ -161,6 +163,7 @@ fn touch_dialog_offers_mute_15m_for_git_fetch_and_renders_cert() {
             body: push_body,
             mark: None,
             lang: Lang::En,
+            touch_confirm: false,
         },
         [WIDTH, 420.0],
     );
@@ -185,6 +188,7 @@ fn dialog_renders_next_hop_destination_for_jump_hosts() {
             body: jump_body.to_string(),
             mark: None,
             lang: Lang::En,
+            touch_confirm: false,
         },
         [WIDTH, 420.0],
     );
@@ -209,6 +213,7 @@ fn confirm_dialog_allows_on_button_and_enter_and_cancels_on_escape() {
         body: body.to_string(),
         mark: None,
         lang: Lang::En,
+        touch_confirm: false,
     };
 
     let mut harness = sized(make(), [WIDTH, 420.0]);
@@ -226,6 +231,30 @@ fn confirm_dialog_allows_on_button_and_enter_and_cancels_on_escape() {
     harness.run();
     press(&mut harness, Key::Escape);
     assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+}
+
+#[test]
+fn confirm_dialog_with_touch_confirm_shows_touch_heading_and_countdown() {
+    let body = "Allow this signature?\n\
+        \n\
+        Who:   ssh db.example.com (pid 42)\n\
+        Where: alice@db.example.com\n\
+        Key:   id_ed25519_work (SHA256:abc)";
+    let view = View {
+        title: "SSH key: confirm".to_string(),
+        kind: Kind::Confirm,
+        body: body.to_string(),
+        mark: None,
+        lang: Lang::En,
+        touch_confirm: true,
+    };
+    let size = measure(&view, None);
+    let mut harness = sized(view, size.into());
+    harness.state_mut().remaining_secs = Some(11.4);
+    harness.run();
+    harness.get_by_label("Touch YubiKey or click Allow (12 s)");
+    harness.get_by_label("Allow");
+    harness.get_by_label("Cancel");
 }
 
 #[test]
@@ -311,6 +340,7 @@ fn dialog_takes_only_the_room_its_content_needs() {
             body: "Заголовок.\nКто:  ssh db (pid 41202)".to_string(),
             mark: None,
             lang: Lang::Ru,
+            touch_confirm: false,
         };
         // Much more room than two lines and a row of buttons need.
         let (mut harness, size) = watched(view, [WIDTH, 600.0]);
@@ -451,6 +481,7 @@ fn compact_ui_shows_host_and_collapses_wsl_bridge_noise() {
         body: body.into(),
         mark: None,
         lang: Lang::En,
+        touch_confirm: false,
     };
     let size = measure(&view, None);
     let mut harness = sized(view, size.into());
@@ -480,6 +511,7 @@ fn git_repo_parent_process_and_live_countdown_are_shown() {
         body: body.into(),
         mark: None,
         lang: Lang::En,
+        touch_confirm: false,
     };
     let size = measure(&view, None);
     let mut harness = sized(view, size.into());
@@ -594,6 +626,7 @@ fn draw_for_inspection() {
                     .into(),
                 mark: Some("🐢 🍌 🔑".into()),
                 lang: Lang::En,
+                touch_confirm: false,
             },
             Some(11.0),
             "",
@@ -615,6 +648,7 @@ fn draw_for_inspection() {
                     .into(),
                 mark: None,
                 lang: Lang::En,
+                touch_confirm: false,
             },
             Some(12.0),
             "",
@@ -633,8 +667,9 @@ fn draw_for_inspection() {
                     .into(),
                 mark: None,
                 lang: Lang::En,
+                touch_confirm: true,
             },
-            None,
+            Some(13.0),
             "",
         ),
         (
@@ -652,6 +687,7 @@ fn draw_for_inspection() {
                     .into(),
                 mark: None,
                 lang: Lang::En,
+                touch_confirm: false,
             },
             None,
             "123456",

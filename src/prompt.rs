@@ -449,6 +449,37 @@ impl Dialog {
         Self::new(crate::platform::builtin_dialog("confirm"))
     }
 
+    /// Spawns the dialog with an optional `YKH_TOUCH_CONFIRM=1` flag telling
+    /// a `Kind::Confirm` dialog that touching the YubiKey will also approve
+    /// (so it stays non-activating and shows a live countdown bar).
+    pub fn spawn_confirm(&self, text: &Text, touch_confirm: bool) -> std::io::Result<Child> {
+        let (program, args) = self
+            .command
+            .split_first()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no command"))?;
+        let substitute = |arg: &String| {
+            arg.replace("{title}", &text.title)
+                .replace("{text}", &text.body)
+        };
+        let mut command = Command::new(program);
+        command
+            .args(args.iter().map(substitute))
+            .env("YKH_TITLE", &text.title)
+            .env("YKH_TEXT", &text.body)
+            .env("YKH_MARK", text.mark.as_deref().unwrap_or_default())
+            .env("YKH_LANG", text.lang.code())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if touch_confirm {
+            command.env("YKH_TOUCH_CONFIRM", "1");
+        }
+        #[cfg(windows)]
+        command.creation_flags(crate::platform::CREATE_NO_WINDOW);
+        command.spawn()
+    }
+
     /// Runs the confirmation dialog and waits until the user answers or `cancel`
     /// fires. Exit 0 = Allowed, exit `EXIT_SNOOZE` (2) = Snoozed, anything else = Cancelled.
     pub async fn confirm(
@@ -456,7 +487,7 @@ impl Dialog {
         text: &Text,
         cancel: tokio_util::sync::CancellationToken,
     ) -> std::io::Result<ConfirmOutcome> {
-        let mut child = self.spawn(text)?;
+        let mut child = self.spawn_confirm(text, false)?;
         tokio::select! {
             status = child.wait() => {
                 let status = status?;

@@ -1,5 +1,5 @@
 PackageIdentifier: IvanKhramov.yubihelper
-PackageVersion: 0.6.0
+PackageVersion: 0.7.0
 PackageLocale: en-US
 Publisher: IvanKhramov
 PublisherUrl: https://github.com/IvanKhramov
@@ -12,7 +12,7 @@ Commands:
   - yubihelper
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/IvanKhramov/yubihelper/releases/download/v0.6.0/yubihelper-x86_64-windows.exe
+    InstallerUrl: https://github.com/IvanKhramov/yubihelper/releases/download/v0.7.0/yubihelper-x86_64-windows.exe
     NestedInstallerFiles:
       - RelativeFilePath: yubihelper-x86_64-windows.exe
         PortableCommandAlias: yubihelper

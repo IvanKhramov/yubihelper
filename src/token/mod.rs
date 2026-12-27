@@ -93,4 +93,22 @@ pub trait Token: Send + Sync + 'static {
     fn pin_status(&self) -> Vec<(u32, Option<std::time::Duration>)> {
         Vec::new()
     }
+
+    /// Whether a hardware touch-to-confirm operation can start right now
+    /// without prompting for a PIN (a YubiKey is connected with either a
+    /// `pin=never, touch=always` slot or a `touch=always` slot whose PIN is
+    /// already cached).
+    fn can_touch_confirm(&self) -> bool {
+        false
+    }
+
+    /// Waits for a single physical touch on the hardware key to approve an
+    /// upstream (non-YubiKey) signature, without ever prompting for a PIN.
+    ///
+    /// Returns `Ok(true)` when touched, `Ok(false)` when no touch-capable slot
+    /// is available without a PIN prompt, or `Err(...)` on timeout/cancel/error.
+    fn wait_for_touch(&self, proceed: &mut dyn FnMut() -> bool) -> Result<bool, TokenError> {
+        let _ = proceed;
+        Ok(false)
+    }
 }

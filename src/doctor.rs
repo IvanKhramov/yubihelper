@@ -103,6 +103,11 @@ pub fn report(config: &Config, config_path: Option<&Path>) -> String {
         }
     }
 
+    let touch_slot = config
+        .upstream
+        .touch_confirm_slot
+        .as_deref()
+        .and_then(|s| crate::token::piv::parse_slot(s).ok());
     // YubiKey PIV slots
     let mut loaded_keys: Option<Vec<SlotKey>> = None;
     match PivToken::new_multi(
@@ -110,6 +115,7 @@ pub fn report(config: &Config, config_path: Option<&Path>) -> String {
         config.slots.as_deref(),
         PinCache::new(None),
     )
+    .and_then(|t| t.with_touch_confirm_slot(config.upstream.touch_confirm_slot.as_deref()))
     .and_then(|t| t.slot_keys())
     {
         Ok(keys) if keys.is_empty() => {
@@ -125,6 +131,9 @@ pub fn report(config: &Config, config_path: Option<&Path>) -> String {
                 let fp = key.key.fingerprint(HashAlg::Sha256);
                 let alg = PublicKey::new(key.key.clone(), "").algorithm().to_string();
                 let mut note = String::new();
+                if touch_slot == Some(key.slot) {
+                    note.push_str(" [touch-confirm button, hidden from SSH]");
+                }
                 if key.touch != TouchPolicy::Always {
                     if config.policy.require_touch_always {
                         note.push_str(" [WARN: hidden by policy.require_touch_always]");
@@ -163,8 +172,11 @@ pub fn report(config: &Config, config_path: Option<&Path>) -> String {
 
     let _ = writeln!(
         out,
-        "[INFO] upstream: socket={:?}, confirm={:?}",
-        config.upstream.socket, config.upstream.confirm
+        "[INFO] upstream: socket={:?}, confirm={:?}, touch_confirm={}, touch_confirm_slot={:?}",
+        config.upstream.socket,
+        config.upstream.confirm,
+        config.upstream.touch_confirm,
+        config.upstream.touch_confirm_slot
     );
 
     // Known hosts and ssh_config

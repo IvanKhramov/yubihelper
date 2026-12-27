@@ -640,7 +640,7 @@ impl Agent {
             log::warn!("malformed confirm@yubihelper payload");
             return Response::Failure;
         };
-        let _reservation = tokio::select! {
+        let reservation = tokio::select! {
             guard = self.signing.clone().lock_owned() => guard,
             _ = cancel.cancelled() => return Response::Failure,
         };
@@ -648,12 +648,114 @@ impl Agent {
         let Some(dialog) = settings.upstream.confirm_dialog.as_ref() else {
             return Response::Failure;
         };
-        match dialog.confirm(&text, cancel).await {
+        match self
+            .confirm_with_optional_touch(dialog, &text, &settings, reservation, cancel)
+            .await
+        {
             Ok(ConfirmOutcome::Allowed) => Response::Success,
             Ok(ConfirmOutcome::Cancelled | ConfirmOutcome::Snoozed) => Response::Failure,
             Err(e) => {
                 log::warn!("confirm dialog failed: {e}");
                 Response::Failure
+            }
+        }
+    }
+
+    /// Shows the confirmation dialog and, when enabled and a pinless/cached
+    /// YubiKey touch slot is ready, also listens for a physical YubiKey touch
+    /// to approve without switching focus to click Allow.
+    async fn confirm_with_optional_touch(
+        &self,
+        dialog: &Dialog,
+        text: &prompt::Text,
+        settings: &Settings,
+        reservation: OwnedMutexGuard<()>,
+        cancel: CancellationToken,
+    ) -> io::Result<ConfirmOutcome> {
+        let touch_active = if settings.upstream.touch_confirm {
+            let token = self.token.clone();
+            spawn_blocking(move || token.can_touch_confirm())
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        let mut child = dialog.spawn_confirm(text, touch_active)?;
+
+        if !touch_active {
+            let outcome = tokio::select! {
+                status = child.wait() => Ok(confirm_outcome_from_status(status?)),
+                _ = cancel.cancelled() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    Ok(ConfirmOutcome::Cancelled)
+                }
+            };
+            drop(reservation);
+            return outcome;
+        }
+
+        let abandoned = cancel.child_token();
+        let token = self.token.clone();
+        let wait_abandoned = abandoned.clone();
+        let mut touch_job =
+            spawn_blocking(move || token.wait_for_touch(&mut || !wait_abandoned.is_cancelled()));
+
+        tokio::select! {
+            result = &mut touch_job => {
+                match result {
+                    Ok(Ok(true)) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        drop(reservation);
+                        return Ok(ConfirmOutcome::Allowed);
+                    }
+                    Ok(Err(TokenError::NotTouched)) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        drop(reservation);
+                        return Ok(ConfirmOutcome::Cancelled);
+                    }
+                    Ok(Ok(false)) => {
+                        log::debug!("touch-to-confirm unavailable at wait time; waiting for dialog");
+                    }
+                    Ok(Err(e)) => {
+                        log::warn!("touch-to-confirm failed ({e}); waiting for dialog");
+                    }
+                    Err(e) => {
+                        log::warn!("touch-to-confirm task panicked ({e}); waiting for dialog");
+                    }
+                }
+                // Fall back cleanly to clicking Allow / Cancel in the open dialog.
+                let outcome = tokio::select! {
+                    status = child.wait() => Ok(confirm_outcome_from_status(status?)),
+                    _ = cancel.cancelled() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        Ok(ConfirmOutcome::Cancelled)
+                    }
+                };
+                drop(reservation);
+                outcome
+            }
+            status = child.wait() => {
+                abandoned.cancel();
+                tokio::spawn(async move {
+                    let _ = touch_job.await;
+                    drop(reservation);
+                });
+                Ok(confirm_outcome_from_status(status?))
+            }
+            _ = cancel.cancelled() => {
+                abandoned.cancel();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                tokio::spawn(async move {
+                    let _ = touch_job.await;
+                    drop(reservation);
+                });
+                Ok(ConfirmOutcome::Cancelled)
             }
         }
     }
@@ -926,7 +1028,7 @@ impl Agent {
         }
 
         if settings.upstream.confirm.needed(details.forwarded) {
-            let _reservation = tokio::select! {
+            let reservation = tokio::select! {
                 guard = self.signing.clone().lock_owned() => guard,
                 _ = cancel.cancelled() => return Err(Refusal::Cancelled("the client went away")),
             };
@@ -939,7 +1041,10 @@ impl Agent {
                 return Err(Refusal::Policy("no confirmation dialog is configured"));
             };
             let text = prompt::render_confirm(&details);
-            match dialog.confirm(&text, cancel.clone()).await {
+            match self
+                .confirm_with_optional_touch(dialog, &text, &current, reservation, cancel.clone())
+                .await
+            {
                 Ok(ConfirmOutcome::Allowed) => {}
                 Ok(ConfirmOutcome::Snoozed) => {
                     self.record_snooze(&details);
@@ -1247,6 +1352,17 @@ impl Agent {
             HostMatch::KnownHashed => Host::KnownHashed { fingerprint },
             HostMatch::Unknown => Host::NotKnown { fingerprint },
         }
+    }
+}
+
+/// Maps a confirmation dialog's exit status to a `ConfirmOutcome`.
+fn confirm_outcome_from_status(status: std::process::ExitStatus) -> ConfirmOutcome {
+    if status.success() {
+        ConfirmOutcome::Allowed
+    } else if status.code() == Some(EXIT_SNOOZE) {
+        ConfirmOutcome::Snoozed
+    } else {
+        ConfirmOutcome::Cancelled
     }
 }
 

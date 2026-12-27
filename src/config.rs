@@ -49,6 +49,15 @@ pub struct UpstreamConfig {
     /// When to show a confirmation dialog before using an upstream key:
     /// `"always"` (default), `"forwarded"`, or `"never"`.
     pub confirm: upstream::Confirm,
+    /// Allow confirming an upstream (ordinary SSH key) signature by touching
+    /// the YubiKey instead of clicking "Allow" (default: `true`).
+    pub touch_confirm: bool,
+    /// Dedicated PIV slot (for example `"9e"` generated with
+    /// `pin-policy=never, touch-policy=always`) used purely as a physical
+    /// touch-to-confirm button for upstream keys. Automatically hidden from
+    /// SSH key listings. When unset, uses any `pin=never, touch=always` slot
+    /// or a `touch=always` slot whose PIN is already cached.
+    pub touch_confirm_slot: Option<String>,
 }
 
 impl Default for UpstreamConfig {
@@ -56,6 +65,8 @@ impl Default for UpstreamConfig {
         Self {
             socket: "auto".to_owned(),
             confirm: upstream::Confirm::default(),
+            touch_confirm: true,
+            touch_confirm_slot: None,
         }
     }
 }

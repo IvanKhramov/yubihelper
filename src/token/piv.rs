@@ -100,6 +100,9 @@ pub struct PivToken {
     /// Allowed YubiKey serial numbers, or `None` to allow every connected YubiKey.
     serials: Option<Vec<Serial>>,
     slots: Vec<SlotId>,
+    /// Dedicated PIV slot used purely as a physical touch-to-confirm button
+    /// for upstream keys; hidden from SSH key listings.
+    touch_confirm_slot: Option<SlotId>,
     pins: PinCache,
     /// The language of what the user is told about the PIN.
     lang: Lang,
@@ -136,11 +139,29 @@ impl PivToken {
         Ok(Self {
             serials: serials.map(|list| list.iter().copied().map(Serial).collect()),
             slots,
+            touch_confirm_slot: None,
             pins,
             lang: Lang::default(),
             device: Mutex::new(()),
             inventory: Mutex::default(),
         })
+    }
+
+    /// Configures a dedicated PIV slot (e.g. `"9e"`) as a physical
+    /// touch-to-confirm button for upstream keys. That slot is automatically
+    /// excluded from SSH key listings and SSH signing.
+    pub fn with_touch_confirm_slot(mut self, slot: Option<&str>) -> Result<Self, TokenError> {
+        self.touch_confirm_slot = match slot {
+            Some(name) => {
+                let parsed = parse_slot(name)?;
+                if !self.slots.contains(&parsed) {
+                    self.slots.push(parsed);
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        Ok(self)
     }
 
     /// Sets the language of what the user is told about the PIN.
@@ -219,6 +240,7 @@ impl Token for PivToken {
         };
         Ok(keys
             .into_iter()
+            .filter(|k| self.touch_confirm_slot != Some(k.slot))
             .map(|k| KeyInfo {
                 key: k.key,
                 comment: k.comment,
@@ -252,9 +274,104 @@ impl Token for PivToken {
     fn pin_status(&self) -> Vec<(u32, Option<std::time::Duration>)> {
         self.pins.status()
     }
+
+    fn can_touch_confirm(&self) -> bool {
+        let _device = locked(&self.device);
+        let Ok(mut yubikeys) = self.open_all() else {
+            return false;
+        };
+        let keys = self.refresh_all(&mut yubikeys);
+        for yubikey in yubikeys {
+            release(yubikey, false);
+        }
+        self.pick_touch_confirm_slot(&keys).is_some()
+    }
+
+    fn wait_for_touch(&self, proceed: &mut dyn FnMut() -> bool) -> Result<bool, TokenError> {
+        let _device = locked(&self.device);
+        let Ok(mut yubikeys) = self.open_all() else {
+            return Ok(false);
+        };
+        let keys = self.refresh_all(&mut yubikeys);
+        let readers: HashMap<u32, String> = yubikeys
+            .iter()
+            .map(|y| (y.serial().0, y.name().to_owned()))
+            .collect();
+        for yubikey in yubikeys {
+            release(yubikey, false);
+        }
+
+        let Some((slot_key, cached_pin)) = self.pick_touch_confirm_slot(&keys) else {
+            return Ok(false);
+        };
+        let device = slot_key.serial;
+        let Some(reader) = readers.get(&device) else {
+            return Ok(false);
+        };
+        let mut challenge = [0u8; 32];
+        if crate::tags::system_random(&mut challenge).is_err() {
+            return Ok(false);
+        }
+        let input =
+            encoding::sign_input(&slot_key.key, &challenge, encoding::SSH_AGENT_RSA_SHA2_256)?;
+        let outcome = card::sign_on_reader(
+            reader,
+            &card::Request {
+                serial: device,
+                pin: cached_pin.as_deref().map(String::as_bytes),
+                algorithm: slot_key.algorithm.id(),
+                slot: slot_key.slot.into(),
+                input: &input,
+            },
+            proceed,
+        );
+        match outcome.result {
+            Ok(_) => Ok(true),
+            Err(CardError::WrongPin { .. }) => {
+                self.pins.clear_device(device);
+                Ok(false)
+            }
+            Err(CardError::NotTouched) => Err(TokenError::NotTouched),
+            Err(CardError::Abandoned) => Err(TokenError::Abandoned),
+            Err(e) => {
+                log::debug!("touch-to-confirm unavailable: {e}");
+                Ok(false)
+            }
+        }
+    }
 }
 
 impl PivToken {
+    /// Picks a `touch=Always` slot that can sign right now without prompting
+    /// for a PIN: prefers the configured `touch_confirm_slot`, then any
+    /// `pin=Never, touch=Always` slot, then any `touch=Always` slot with a
+    /// currently cached PIN.
+    fn pick_touch_confirm_slot(
+        &self,
+        keys: &[SlotKey],
+    ) -> Option<(SlotKey, Option<crate::pin::Pin>)> {
+        let usable = |k: &SlotKey| -> Option<(SlotKey, Option<crate::pin::Pin>)> {
+            if k.touch != TouchPolicy::Always {
+                return None;
+            }
+            if k.pin_policy == Some(PinPolicy::Never) {
+                return Some((k.clone(), None));
+            }
+            self.pins.get(k.serial).map(|pin| (k.clone(), Some(pin)))
+        };
+
+        if let Some(preferred) = self.touch_confirm_slot {
+            return keys.iter().find(|k| k.slot == preferred).and_then(usable);
+        }
+        if let Some(pinless) = keys
+            .iter()
+            .find(|k| k.touch == TouchPolicy::Always && k.pin_policy == Some(PinPolicy::Never))
+            .and_then(usable)
+        {
+            return Some(pinless);
+        }
+        keys.iter().find_map(usable)
+    }
     fn sign_locked(
         &self,
         key: &KeyData,
@@ -273,7 +390,10 @@ impl PivToken {
             release(yubikey, false);
         }
 
-        let matches: Vec<SlotKey> = keys.into_iter().filter(|k| &k.key == key).collect();
+        let matches: Vec<SlotKey> = keys
+            .into_iter()
+            .filter(|k| &k.key == key && self.touch_confirm_slot != Some(k.slot))
+            .collect();
         if matches.len() > 1 {
             return Err(TokenError::Device(
                 "multiple connected YubiKeys hold the same public key; set `serial` in config"
