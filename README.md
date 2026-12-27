@@ -1,128 +1,141 @@
 # yubihelper
 
-**An SSH agent for YubiKey that asks for a touch, not a click, and tells you
-what you are approving.**
+**A cross-platform SSH agent for YubiKey PIV (and ordinary SSH keys) that asks
+for a touch, not a click, and tells you exactly what you are approving.**
 
-![The touch dialog: a mark of three emoji, who asks, where the login goes, which key](assets/dialog.png)
+![Touch dialog showing emoji mark, live countdown, verified bastion host, jump destination, user certificate TTL, and key](assets/dialog.png)
 
-Touch the key and you are in; the dialog closes by itself. The only button is
-"Cancel". There is nothing to click to approve: a click can be made by
-malware, a touch cannot.
+Touch the YubiKey and you are in; the dialog closes by itself. For hardware
+keys there is nothing to click to approve — a click can be forged by malware,
+a physical touch cannot.
 
-## Why
+## Dialogs at a glance
 
-- **One touch per login.** `ssh-add -c -s libykcs11.so` takes a click in
-  askpass and then a touch, twice through a jump host. Here the touch is the
-  confirmation.
-- **You see who asks and where it goes.** The process and its parents, the
-  user and the server. The server is taken from the data being signed and
-  your `known_hosts`, not from a command line anyone can make up.
-- **You can tell your `ssh` from someone else's.** `ssh` prints three emoji
-  in the terminal, and the dialog of that very `ssh` shows the same three.
-- **Works with a forwarded agent, without trusting the host in the middle.**
-  The dialog says the request was relayed and names the destination only when
-  the signature itself carries it.
-- **One file, nothing to install around it.** The dialogs are built in: no
-  askpass, no pinentry, no PKCS#11 module. English, Russian and Finnish.
-- **Starts like `ssh-agent`.** `eval $(yubihelper agent)`, the options you
-  know (`-a`, `-D`, `-k`, `-t`), and starting it twice is harmless.
-- **Careful with the PIN.** It is stored in page-locked RAM (`mlock` /
-  `VirtualLock`) per YubiKey serial number, wiped after eight hours, and cleared
-  immediately on screen lock, sleep, or unplugging the YubiKey (Windows, macOS,
-  and Linux).
-- **Primary and backup YubiKeys, plus ordinary SSH keys.** Plug in one or
-  multiple YubiKeys (each with an isolated PIN cache) and keep using ordinary
-  keys from `ssh-agent`, macOS Keychain, GNOME Keyring, Windows
-  `openssh-ssh-agent`, or a local WSL2 `ssh-agent` behind one `SSH_AUTH_SOCK`,
-  with an **Allow / Cancel** confirmation dialog before software keys sign.
+| Background Git fetch (`Mute 15m`) | Upstream / ordinary SSH key (`Allow`) |
+|---|---|
+| ![Git fetch dialog with repository, parent process, and Mute 15m button](assets/dialog-git.png) | ![Confirmation dialog for an upstream SSH agent key with Allow and Cancel](assets/dialog-confirm.png) |
+
+| YubiKey PIN prompt (with jump destination) |
+|---|
+| ![PIN entry dialog with masked dots and verified bastion + next hop](assets/dialog-pin.png) |
+
+## Highlights
+
+- **One touch per login.** No double prompts (`askpass` + touch) like
+  `ssh-add -c -s libykcs11.so`. The hardware touch is the confirmation.
+- **Verified host, jump destination, Git repo, and certificate TTL.** Shows the
+  cryptographically verified server from the signed bytes and `known_hosts`
+  (including hashed `known_hosts` resolved via `ssh_config`), the final target
+  host (`-> target`) behind `ProxyJump` / `ProxyCommand -W`, Git repository and
+  `fetch`/`push` direction, and OpenSSH user certificate principals + remaining
+  TTL (rejecting expired certs before blinking the key).
+- **Terminal emoji marks (`yubihelper tag`).** `ssh` prints three random emoji
+  in your terminal and the matching dialog shows the same three — works locally
+  and across WSL2 via `yubihelper bridge`.
+- **Ordinary SSH keys alongside YubiKey (`[upstream]` & WSL2 `--fallback-agent`).**
+  Keep using keys from `ssh-agent`, macOS Keychain, GNOME Keyring, Windows
+  `openssh-ssh-agent`, or a local WSL2 `ssh-agent` behind a single
+  `SSH_AUTH_SOCK`. `ssh-add` forwards transparently (without decoding private
+  keys), and software keys show an **Allow / Cancel** confirmation dialog
+  (`confirm = "always" | "forwarded" | "never"`).
 - **Tames noisy IDE / background Git polls.** Silence repetitive background
-  `git fetch` / `ls-remote` calls with `[[policy.deny]]` rules or click
-  "Mute 15m" in the touch dialog, without ever weakening physical touch
-  approval for `git push` or SSH logins.
+  `git fetch` / `ls-remote` requests with `[[policy.deny]]` rules or click
+  **Mute 15m** in the dialog (`ssh-add -D` clears mutes). Never applies to
+  `git push`, `SSHSIG`, or forwarded connections, and never auto-approves.
+- **Session-aware PIN security.** PINs are kept in page-locked RAM
+  (`mlock` / `VirtualLock`) per YubiKey serial number, wiped after eight hours,
+  and cleared immediately on screen lock, sleep, or unplugging the YubiKey
+  (Windows, macOS, and Linux).
+- **Primary and backup YubiKeys.** Plug in multiple YubiKeys simultaneously
+  (`serials = [...]` or auto); each key keeps an isolated PIN cache so one
+  key's PIN is never tried on another.
+- **Modern PIV 5.7+ cryptography.** Supports RSA 1024/2048/3072/4096
+  (`rsa-sha2-256` / `rsa-sha2-512`), ECDSA P-256/P-384, Ed25519 (YubiKey
+  5.7+), and OpenSSH user certificates (`CertificateFile` or dynamic
+  `certificates = [...]` in `config.toml`), with optional
+  `require_touch_always = true`.
+- **Single self-contained binary.** Built-in high-contrast dialogs (non-focus-stealing
+  on touch prompts), procedural icon, Windows system tray, and English /
+  Russian / Finnish UI.
 
 Your keys stay where they are: the same PIV slots, the same public keys on
 the servers.
 
 ## Install
 
-You need a YubiKey 5 with an SSH key in a PIV slot. The binaries are on the
-[releases page](https://github.com/IvanKhramov/yubihelper/releases), each with
-its sha256 next to it.
-
-### Linux (x86-64)
-
-```sh
-curl -LO https://github.com/IvanKhramov/yubihelper/releases/latest/download/yubihelper-x86_64-linux
-install -Dm755 yubihelper-x86_64-linux ~/.local/bin/yubihelper
-```
-
-The binary runs on any distribution with glibc 2.17 or newer. It needs
-`pcscd` running (`sudo apt install pcscd`) and a graphical session, Wayland or
-X11. If `pcscd` of your distribution refuses it, [build from
-source](BUILDING.md).
-
-### macOS (Apple silicon and Intel, macOS 11+)
-
-```sh
-curl -LO https://github.com/IvanKhramov/yubihelper/releases/latest/download/yubihelper-universal-macos
-sudo mkdir -p /usr/local/bin
-sudo install -m755 yubihelper-universal-macos /usr/local/bin/yubihelper
-```
-
-Nothing else is needed: smart card support is part of macOS. The binary is
-not signed by Apple, so a copy downloaded with a browser is blocked; `curl`
-avoids that, and for a blocked copy this helps:
-
-```sh
-xattr -d com.apple.quarantine yubihelper-universal-macos
-```
+You need a YubiKey 5 with an SSH key in a PIV slot. Prebuilt binaries and
+`.sha256` checksums are on the
+[releases page](https://github.com/IvanKhramov/yubihelper/releases).
+Ready-to-use **Scoop**, **Homebrew**, and **WinGet** manifests are in
+[packaging/](packaging/README.md).
 
 ### Windows (x86-64) and WSL2
 
 ```powershell
 $dir = "$env:LOCALAPPDATA\Programs\yubihelper"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-Invoke-WebRequest -Uri "https://github.com/IvanKhramov/yubihelper/releases/latest/download/yubihelper-x86_64-windows.exe" -OutFile "$dir\yubihelper.exe"
+curl.exe -fLo "$dir\yubihelper.exe" "https://github.com/IvanKhramov/yubihelper/releases/latest/download/yubihelper-x86_64-windows.exe"
 ```
 
-Add `$env:LOCALAPPDATA\Programs\yubihelper` to your user `PATH`. Smart card
-support (WinSCard) is built into Windows.
+Add `$env:LOCALAPPDATA\Programs\yubihelper` to your user `PATH`, then install
+autostart:
+
+```powershell
+yubihelper.exe install
+yubihelper.exe doctor
+```
 
 The Windows agent listens on the named pipe `\\.\pipe\yubihelper-agent`
-(accessible only to your user and LocalSystem) and shows the touch/PIN dialog
-natively on your Windows desktop without stealing keyboard focus on touch
-prompts. To share it with **WSL2** without `usbipd-win` (so the YubiKey stays
-available to Windows browsers for FIDO2 / Passkeys) while keeping the real WSL
-process chain and Git repository visible in the dialog, bridge the pipe with
-`yubihelper bridge` and `npiperelay.exe` — see
-[USAGE.md](USAGE.md#windows-and-wsl2).
+(owner + LocalSystem DACL, remote SMB clients rejected), displays a system tray
+icon with **Forget PIN & Snoozes**, **Reload configuration**, and **Quit**
+(pass `--no-tray` to disable), and keeps the YubiKey free for Windows browsers
+(FIDO2 / Passkeys).
 
-## Set up
+To share the Windows agent with **WSL2** (with real Linux process chains,
+terminal emoji marks, and optional merging of your local WSL `~/.ssh/agent.sock`
+keys with Windows confirmation popups), run `yubihelper bridge` + `npiperelay.exe`
+— see [USAGE.md](USAGE.md#windows-and-wsl2).
 
-**1. Check that the key and configuration are healthy.**
+### macOS (Apple silicon and Intel, macOS 11+)
+
+```sh
+curl -fLo /tmp/yubihelper https://github.com/IvanKhramov/yubihelper/releases/latest/download/yubihelper-universal-macos
+sudo install -m755 /tmp/yubihelper /usr/local/bin/yubihelper
+rm -f /tmp/yubihelper
+yubihelper install
+```
+
+Smart card support is built into macOS. If a browser download was quarantined:
+
+```sh
+xattr -d com.apple.quarantine /usr/local/bin/yubihelper
+```
+
+### Linux (x86-64)
+
+```sh
+curl -fLo /tmp/yubihelper https://github.com/IvanKhramov/yubihelper/releases/latest/download/yubihelper-x86_64-linux
+install -Dm755 /tmp/yubihelper ~/.local/bin/yubihelper
+rm -f /tmp/yubihelper
+yubihelper install
+```
+
+The portable binary runs on any distribution with glibc 2.17 or newer. It needs
+`pcscd` running (`sudo apt install pcscd`) and a graphical session (Wayland or
+X11).
+
+## Quick start
+
+**1. Check health and public keys:**
 
 ```sh
 yubihelper doctor
 yubihelper keys
 ```
 
-**2. Install autostart (or start manually).**
+**2. Point `ssh` at `yubihelper`** in `~/.ssh/config`:
 
-```sh
-yubihelper install --dry-run   # preview systemd / LaunchAgent / Task Scheduler setup
-yubihelper install             # install & start autostart service
-yubihelper status              # inspect active keys, PIN TTL, snoozes and policy
-```
-
-Or put `eval $(yubihelper agent)` into `~/.bashrc` or `~/.zshrc`; starting it
-twice is harmless. On Windows the agent also shows a system tray icon with
-quick **Forget PIN & Snoozes**, **Reload configuration**, and **Quit** actions
-(pass `--no-tray` to disable).
-
-**3. Point `ssh` at it** in `~/.ssh/config`, whatever other agent the desktop
-runs:
-
-```
+```sshconfig
 Host *
     # Linux
     IdentityAgent ${XDG_RUNTIME_DIR}/yubihelper/agent.sock
@@ -131,41 +144,38 @@ Host *
     # Windows (OpenSSH)
     # IdentityAgent //./pipe/yubihelper-agent
 
-# Optional, at the very end of the file: the emoji mark.
+# Optional, at the very end of the file: terminal emoji mark.
 Match exec "yubihelper tag %h"
 ```
 
-**4. Log in.**
+**3. Everyday commands:**
 
+```sh
+yubihelper status     # live keys, cached PIN TTLs, active snoozes, policy
+yubihelper reload     # hot-reload config.toml (keeps previous config on error)
+yubihelper forget     # drop cached PINs and active snoozes (same as ssh-add -D)
+yubihelper doctor     # full diagnostic check of config, YubiKey, certs, known_hosts
 ```
-$ ssh db
-yubihelper: 🐢 🍌 🔑  db.example.com
-```
-
-The dialog with the same three emoji appears; read it and touch the key.
 
 ## Good to know
 
-- **The touch is enforced by the key, not by the agent.** Generate the key
-  with touch policy `always`; a key with policy `never` signs without a touch
-  under any agent.
-- **A touch wait cannot be interrupted.** After "Cancel" the client is refused
-  at once, but the key stays busy for about 15 seconds.
-- **Keys:** RSA 1024/2048/3072/4096, ECDSA P-256/P-384, and Ed25519 (YubiKey
-  5.7+ PIV), plus OpenSSH user certificates backed by those keys
-  (`CertificateFile` in `ssh_config` or `certificates` in `config.toml`).
-- **Package manifests:** Scoop, Homebrew, and WinGet manifests live in
-  [packaging/](packaging/README.md).
-- **The dialog informs, it does not authorise.** If the key blinks and there
-  is no dialog, do not touch it.
+- **Touch is enforced by the YubiKey, not the agent.** Generate keys with touch
+  policy `always` (and optionally set `[policy] require_touch_always = true` to
+  hide non-`always` slots).
+- **A touch wait cannot be interrupted.** Clicking "Cancel" refuses the SSH
+  client immediately, but the hardware stays busy for ~15 seconds.
+- **The dialog informs, it does not authorise hardware signatures.** If your
+  YubiKey blinks with no dialog on screen, do not touch it.
 
 ## More
 
-- [USAGE.md](USAGE.md): options of the agent, the configuration file, marks,
-  languages, limitations.
-- [HOW_IT_WORKS.md](HOW_IT_WORKS.md): what happens to a request, the security
-  model, why a touch wait cannot be cancelled.
-- [BUILDING.md](BUILDING.md): building from source, the portable Docker
-  build, macOS, tests.
+- [USAGE.md](USAGE.md): full CLI reference, `config.toml`, Windows/WSL2 bridge
+  setup, `[upstream]`, `[[policy.deny]]`, marks, languages, limitations.
+- [HOW_IT_WORKS.md](HOW_IT_WORKS.md): request lifecycle, security model, why a
+  touch wait cannot be cancelled.
+- [BUILDING.md](BUILDING.md): building from source, portable Docker build,
+  macOS, Windows, tests.
+- [packaging/README.md](packaging/README.md): Scoop, Homebrew, WinGet, and CI
+  code signing setup.
 
 MIT licence.

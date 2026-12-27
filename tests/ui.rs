@@ -565,7 +565,7 @@ fn buttons_speak_the_language_of_the_dialog() {
     }
 }
 
-/// Not a check: draws both dialogs to PNG files for a human to look at.
+/// Not a check: draws showcase dialogs to PNG files for docs and inspection.
 /// Runs only when `YKH_SNAPSHOT_DIR` names a directory.
 #[test]
 fn draw_for_inspection() {
@@ -574,8 +574,91 @@ fn draw_for_inspection() {
     };
     let fonts = std::env::var_os("YKH_EMOJI_FONT")
         .map(|font| with_emoji_font(std::fs::read(font).expect("the emoji font")));
-    for (name, kind, typed) in [("touch", Kind::Touch, ""), ("pin", Kind::Pin, "1234")] {
-        let view = view(kind);
+
+    let cases: [(&str, View, Option<f32>, &str); 4] = [
+        (
+            "dialog",
+            View {
+                title: "YubiKey: touch the key".into(),
+                kind: Kind::Touch,
+                body: "Touch the key to allow the signature.\n\
+                       About 15 s to touch. After \"Cancel\" the key stays busy until that time runs out.\n\
+                       \n\
+                       Who:   ssh bastion.example.com -W 10.12.0.109:22 (pid 41202)\n\
+                       \x20      ← ssh prod-db-01 -A (pid 40977)\n\
+                       Where: alice@bastion.example.com (198.51.100.10)\n\
+                       \x20      host key SHA256:abc is in known_hosts\n\
+                       Next:  prod-db-01 (10.12.0.109)\n\
+                       Cert:  alice (7h 45m)\n\
+                       Key:   YubiKey #12345678 PIV 9a (SHA256:def)"
+                    .into(),
+                mark: Some("🐢 🍌 🔑".into()),
+                lang: Lang::En,
+            },
+            Some(11.0),
+            "",
+        ),
+        (
+            "dialog-git",
+            View {
+                title: "YubiKey: touch the key".into(),
+                kind: Kind::Touch,
+                body: "Touch the key to allow the signature.\n\
+                       About 15 s to touch. After \"Cancel\" the key stays busy until that time runs out.\n\
+                       \n\
+                       Who:   /usr/bin/ssh git@git.example.com git-upload-pack 'org/service-api.git' (pid 23482)\n\
+                       \x20      ← git ls-remote --symref -- origin HEAD (pid 23481)\n\
+                       \x20      ← ide-helper (pid 2336)\n\
+                       Where: git@git.example.com\n\
+                       \x20      host key SHA256:abc is in known_hosts\n\
+                       Key:   YubiKey #12345678 PIV 9a (SHA256:def)"
+                    .into(),
+                mark: None,
+                lang: Lang::En,
+            },
+            Some(12.0),
+            "",
+        ),
+        (
+            "dialog-confirm",
+            View {
+                title: "SSH key: confirm".into(),
+                kind: Kind::Confirm,
+                body: "Allow this signature?\n\
+                       \n\
+                       Who:   ssh deploy@staging.example.com (pid 5102)\n\
+                       Where: deploy@staging.example.com (203.0.113.42)\n\
+                       \x20      host key SHA256:xyz is in known_hosts\n\
+                       Key:   id_ed25519_work (SHA256:987)"
+                    .into(),
+                mark: None,
+                lang: Lang::En,
+            },
+            None,
+            "",
+        ),
+        (
+            "dialog-pin",
+            View {
+                title: "YubiKey: PIN".into(),
+                kind: Kind::Pin,
+                body: "Enter the PIN of the key YubiKey #12345678 PIV 9a (YubiKey #12345678).\n\
+                       \n\
+                       Who:   ssh bastion.example.com -W 10.12.0.109:22 (pid 41202)\n\
+                       Where: alice@bastion.example.com (198.51.100.10)\n\
+                       \x20      host key SHA256:abc is in known_hosts\n\
+                       Next:  prod-db-01 (10.12.0.109)\n\
+                       Key:   YubiKey #12345678 PIV 9a (SHA256:def)"
+                    .into(),
+                mark: None,
+                lang: Lang::En,
+            },
+            None,
+            "123456",
+        ),
+    ];
+
+    for (name, view, remaining, typed) in cases {
         let size = measure(&view, fonts.as_ref());
         let mut harness = Harness::builder()
             .with_size(size + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
@@ -588,8 +671,9 @@ fn draw_for_inspection() {
             );
         if let Some(fonts) = &fonts {
             harness.ctx.set_fonts(fonts.clone());
-            harness.run();
         }
+        harness.state_mut().remaining_secs = remaining;
+        harness.run();
         if !typed.is_empty() {
             type_text(&mut harness, typed);
         }
