@@ -245,6 +245,8 @@ impl Harness {
             known_hosts: vec![path("known_hosts")],
             ssh_configs: Vec::new(),
             certificates,
+            auto_discover_certs: false,
+            notice_dialog: None,
             resolve_with_ssh: false,
             // The texts these tests look for are the Russian ones.
             lang: Lang::Ru,
@@ -2050,6 +2052,8 @@ async fn require_touch_always_hides_non_always_keys() {
         known_hosts: Vec::new(),
         ssh_configs: Vec::new(),
         certificates: Vec::new(),
+        auto_discover_certs: false,
+        notice_dialog: None,
         resolve_with_ssh: false,
         lang: Lang::En,
         upstream: yubihelper::upstream::Upstream::off(),
@@ -2176,6 +2180,8 @@ async fn static_deny_rule_and_snooze_block_background_git_fetch() {
         known_hosts: Vec::new(),
         ssh_configs: Vec::new(),
         certificates: Vec::new(),
+        auto_discover_certs: false,
+        notice_dialog: None,
         resolve_with_ssh: false,
         lang: Lang::En,
         upstream: yubihelper::upstream::Upstream::off(),
@@ -2382,6 +2388,8 @@ async fn query_status_reload_and_unknown_extensions_work() {
         known_hosts: Vec::new(),
         ssh_configs: Vec::new(),
         certificates: Vec::new(),
+        auto_discover_certs: false,
+        notice_dialog: None,
         resolve_with_ssh: false,
         lang: Lang::En,
         upstream: yubihelper::upstream::Upstream::off(),
@@ -2400,6 +2408,8 @@ async fn query_status_reload_and_unknown_extensions_work() {
             known_hosts: Vec::new(),
             ssh_configs: Vec::new(),
             certificates: Vec::new(),
+            auto_discover_certs: false,
+            notice_dialog: None,
             resolve_with_ssh: false,
             lang: Lang::En,
             upstream: yubihelper::upstream::Upstream::off(),
@@ -2550,6 +2560,8 @@ async fn upstream_agent_keys_are_listed_confirmed_and_forwarded() {
         known_hosts: Vec::new(),
         ssh_configs: Vec::new(),
         certificates: Vec::new(),
+        auto_discover_certs: false,
+        notice_dialog: None,
         resolve_with_ssh: false,
         lang: Lang::En,
         upstream: Upstream {
@@ -2693,6 +2705,8 @@ async fn upstream_signature_can_be_approved_by_yubikey_touch() {
         known_hosts: Vec::new(),
         ssh_configs: Vec::new(),
         certificates: Vec::new(),
+        auto_discover_certs: false,
+        notice_dialog: None,
         resolve_with_ssh: false,
         lang: Lang::En,
         upstream: Upstream {
@@ -2806,6 +2820,8 @@ async fn relayed_confirm_records_and_enforces_git_fetch_snooze() {
         known_hosts: Vec::new(),
         ssh_configs: Vec::new(),
         certificates: Vec::new(),
+        auto_discover_certs: false,
+        notice_dialog: None,
         resolve_with_ssh: false,
         lang: Lang::En,
         upstream: Upstream {
@@ -2887,4 +2903,111 @@ async fn relayed_confirm_records_and_enforces_git_fetch_snooze() {
         1,
         "second confirm must be silently denied while snoozed: {invocations:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_user_certificate_shows_notice_once_until_renewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", KEY_COMMENT, "-f"])
+        .arg(path("key")))
+    .await
+    .unwrap();
+    run(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(path("ca")))
+    .await
+    .unwrap();
+    // Issue an already-expired user certificate for `key.pub`.
+    run(Command::new("ssh-keygen").args([
+        "-q",
+        "-s",
+        &path("ca").to_string_lossy(),
+        "-I",
+        "expired-test",
+        "-n",
+        "alice",
+        "-V",
+        "20200101000000:20200102000000",
+        &path("key.pub").to_string_lossy(),
+    ]))
+    .await
+    .unwrap();
+
+    let key = PrivateKey::read_openssh_file(&path("key")).unwrap();
+    std::fs::remove_file(path("key")).unwrap();
+    let token = Arc::new(SoftToken {
+        key,
+        touch: TouchPolicy::Always,
+        pin_wait: Duration::ZERO,
+        touch_wait: Duration::ZERO,
+        never_touched: AtomicBool::new(false),
+        asks_for_pin: AtomicBool::new(false),
+        pins: std::sync::Mutex::new(Vec::new()),
+        busy: AtomicBool::new(false),
+        overlaps: AtomicUsize::new(0),
+        signatures: AtomicUsize::new(0),
+        touch_confirm_wait: None,
+        touch_confirms: AtomicUsize::new(0),
+    });
+
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n---\\n' \"$YKH_TEXT\" >> '{dir}/notices'\n",
+        dir = dir.path().display()
+    );
+    std::fs::write(path("notice-dialog"), script).unwrap();
+    std::fs::set_permissions(
+        path("notice-dialog"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let socket = path("agent.sock");
+    let listener = agent::bind(&socket).unwrap();
+    let settings = Settings {
+        refuse: vec![Refuse::NoDialog],
+        require_touch_always: false,
+        deny: Vec::new(),
+        dialog: None,
+        pin: PinEntry::builtin(),
+        touch_delay: Duration::ZERO,
+        known_hosts: Vec::new(),
+        ssh_configs: Vec::new(),
+        certificates: vec![path("key-cert.pub")],
+        auto_discover_certs: false,
+        notice_dialog: Dialog::new(vec![path("notice-dialog").to_string_lossy().into_owned()]),
+        resolve_with_ssh: false,
+        lang: Lang::En,
+        upstream: yubihelper::upstream::Upstream::off(),
+    };
+    tokio::spawn(Agent::new(token, settings).serve(listener));
+
+    // Listing keys twice must only emit the expired-cert notice once.
+    for _ in 0..2 {
+        let out = run(Command::new("ssh-add")
+            .arg("-L")
+            .env("SSH_AUTH_SOCK", &socket))
+        .await
+        .unwrap();
+        assert_eq!(
+            out.lines().count(),
+            1,
+            "expired cert must not be offered: {out}"
+        );
+    }
+
+    eventually("expired cert notice is written", || {
+        path("notices").exists()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let notices = std::fs::read_to_string(path("notices")).unwrap();
+    assert_eq!(
+        notices.matches("User certificate has expired.").count(),
+        1,
+        "notice should fire exactly once per expired cert file: {notices}"
+    );
+    assert!(notices.contains("Cert:  alice"), "{notices}");
 }

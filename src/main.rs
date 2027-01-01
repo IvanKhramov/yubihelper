@@ -31,6 +31,7 @@ use yubihelper::token::piv::{PivToken, slot_name};
 #[cfg(windows)]
 use yubihelper::tray::{self, TrayCallbacks};
 use yubihelper::ui;
+use yubihelper::update::{self, UpdateOptions};
 use yubihelper::upstream::{self, Upstream};
 
 /// SSH agent for YubiKey PIV keys with a touch prompt that shows who is asking.
@@ -68,6 +69,24 @@ enum Command {
     /// Drop cached PINs and active background-fetch snoozes on the running agent.
     Forget {
         /// Agent socket or named pipe; overrides the configuration file.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Check for and install the latest prebuilt release (verified by SHA-256).
+    Update {
+        /// Check whether a newer release is available without modifying anything.
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if already on the target version.
+        #[arg(long)]
+        force: bool,
+        /// Install a specific release tag (e.g. `v0.8.0`).
+        #[arg(long = "tag", alias = "target-version", value_name = "TAG")]
+        target_version: Option<String>,
+        /// GitHub repository (`owner/repo`) to download releases from.
+        #[arg(long, default_value = update::DEFAULT_REPO, hide = true)]
+        repo: String,
+        /// Agent socket or named pipe to stop/restart during Windows updates.
         #[arg(long)]
         socket: Option<PathBuf>,
     },
@@ -179,6 +198,7 @@ enum DialogKind {
     Touch,
     Pin,
     Confirm,
+    Notice,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -229,6 +249,23 @@ fn main() -> anyhow::Result<()> {
             tags::request_forget(&path)
                 .with_context(|| format!("clearing cached PIN at {}", path.display()))?;
             println!("cached PINs and active snoozes cleared");
+            Ok(())
+        }
+        Command::Update {
+            check,
+            force,
+            target_version,
+            repo,
+            socket,
+        } => {
+            let output = update::run(&UpdateOptions {
+                check_only: check,
+                force,
+                version: target_version,
+                repo,
+                socket: socket.unwrap_or_else(|| config.socket_path()),
+            })?;
+            print!("{output}");
             Ok(())
         }
         Command::Install {
@@ -320,6 +357,7 @@ fn show_dialog(kind: DialogKind) -> i32 {
             DialogKind::Touch => ui::Kind::Touch,
             DialogKind::Pin => ui::Kind::Pin,
             DialogKind::Confirm => ui::Kind::Confirm,
+            DialogKind::Notice => ui::Kind::Notice,
         },
         // The mark is drawn large on its own; its line in the text is for
         // dialogs that cannot do that.
@@ -349,9 +387,9 @@ fn show_dialog(kind: DialogKind) -> i32 {
             if written.is_ok() { 0 } else { FAILED }
         }
         Ok(ui::Outcome::Allowed) => 0,
-        // For the touch dialog leaving is all there is to say.
+        // For the touch and notice dialogs leaving is all there is to say.
         Ok(ui::Outcome::Cancelled) => match kind {
-            DialogKind::Touch => 0,
+            DialogKind::Touch | DialogKind::Notice => 0,
             DialogKind::Pin | DialogKind::Confirm => pin::EXIT_CANCELLED,
         },
         Ok(ui::Outcome::Snoozed) => agent::EXIT_SNOOZE,
@@ -394,6 +432,10 @@ fn agent_settings(config: &Config, lang: Lang, own_socket: Option<PathBuf>) -> S
         known_hosts: config.known_hosts(),
         ssh_configs: config.ssh_configs(),
         certificates: config.certificates(),
+        auto_discover_certs: true,
+        notice_dialog: (!config.dialog.command.is_empty())
+            .then(Dialog::builtin_notice)
+            .flatten(),
         resolve_with_ssh: config.hosts.resolve_with_ssh,
         lang,
         upstream: Upstream {

@@ -31,6 +31,9 @@ const MAX_HEIGHT: f32 = 640.0;
 const MAX_RESIZE_REQUESTS: u32 = 20;
 const CARET_BLINK: Duration = Duration::from_millis(500);
 const COUNTDOWN_TICK: Duration = Duration::from_millis(100);
+/// Ignore Enter in a freshly opened confirmation dialog so a key held down or
+/// typed into the window underneath cannot accidentally approve or dismiss it.
+pub const CONFIRM_ENTER_GRACE: Duration = Duration::from_millis(500);
 
 /// Length of a PIV PIN in bytes. A PIN outside these bounds is not sent: the
 /// card would count it as a wrong attempt.
@@ -60,6 +63,8 @@ pub enum Kind {
     Pin,
     /// Asks for explicit Allow / Cancel approval for an upstream (non-YubiKey) key.
     Confirm,
+    /// Non-blocking informational/warning notice (e.g. expired user certificate).
+    Notice,
 }
 
 /// What the dialog shows.
@@ -106,6 +111,10 @@ pub struct State {
     pub outcome: Option<Outcome>,
     /// Live remaining touch timeout in seconds; `None` in headless tests.
     pub remaining_secs: Option<f32>,
+    /// When the dialog opened; used to ignore stray Enter during the grace window.
+    pub opened_at: Instant,
+    /// Keyboard focus in `Kind::Confirm`: `false` = Cancel (default), `true` = Allow.
+    pub confirm_focus_allow: bool,
 }
 
 impl Default for State {
@@ -116,6 +125,8 @@ impl Default for State {
             pin: Zeroizing::new(String::with_capacity(PIN_MAX)),
             outcome: None,
             remaining_secs: None,
+            opened_at: Instant::now(),
+            confirm_focus_allow: false,
         }
     }
 }
@@ -152,11 +163,33 @@ impl State {
                     ..
                 } => self.outcome = Some(Outcome::Cancelled),
                 Event::Key {
+                    key: Key::Tab | Key::ArrowLeft | Key::ArrowRight,
+                    pressed: true,
+                    ..
+                } if kind == Kind::Confirm => {
+                    self.confirm_focus_allow = !self.confirm_focus_allow;
+                }
+                Event::Key {
                     key: Key::Enter,
                     pressed: true,
                     ..
                 } if kind == Kind::Confirm => {
-                    self.outcome = Some(Outcome::Allowed);
+                    if self.opened_at.elapsed() >= CONFIRM_ENTER_GRACE {
+                        self.outcome = Some(if self.confirm_focus_allow {
+                            Outcome::Allowed
+                        } else {
+                            Outcome::Cancelled
+                        });
+                    }
+                }
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    ..
+                } if kind == Kind::Notice => {
+                    if self.opened_at.elapsed() >= CONFIRM_ENTER_GRACE {
+                        self.outcome = Some(Outcome::Cancelled);
+                    }
                 }
                 _ if kind != Kind::Pin => {}
                 Event::Text(text) | Event::Paste(text) => self.type_text(text),
@@ -438,6 +471,7 @@ fn compact_heading(
                 raw
             }
         }
+        Kind::Notice => raw,
     };
     match timeout {
         Some(hint) => format!("{base} ({hint})"),
@@ -541,7 +575,7 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
     ui.input(|input| state.keys(view.kind, &input.events));
 
     let summary = Summary::parse(view, state.remaining_secs);
-    let accent = if summary.has_warning() {
+    let accent = if summary.has_warning() || view.kind == Kind::Notice {
         ACCENT_WARN
     } else {
         ACCENT_OK
@@ -590,26 +624,46 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
                         state.submit();
                     }
                 } else if view.kind == Kind::Confirm {
-                    let allow = ui.add(
+                    let mut allow_btn = egui::Button::new(
+                        RichText::new(texts.allow)
+                            .size(15.0)
+                            .strong()
+                            .color(BG_BODY),
+                    )
+                    .fill(accent)
+                    .min_size(Vec2::new(86.0, 30.0));
+                    if state.confirm_focus_allow {
+                        allow_btn = allow_btn.stroke(Stroke::new(2.0, TEXT_PRIMARY));
+                    }
+                    let allow = ui.add(allow_btn);
+                    if allow.clicked() {
+                        state.outcome = Some(Outcome::Allowed);
+                    }
+                } else if view.kind == Kind::Notice {
+                    let ok = ui.add(
                         egui::Button::new(
-                            RichText::new(texts.allow)
+                            RichText::new(texts.submit)
                                 .size(15.0)
                                 .strong()
                                 .color(BG_BODY),
                         )
                         .fill(accent)
-                        .min_size(Vec2::new(86.0, 30.0)),
+                        .min_size(Vec2::new(76.0, 30.0)),
                     );
-                    if allow.clicked() {
-                        state.outcome = Some(Outcome::Allowed);
+                    if ok.clicked() {
+                        state.outcome = Some(Outcome::Cancelled);
                     }
                 }
-                let cancel = ui.add(
-                    egui::Button::new(RichText::new(texts.cancel).size(15.0))
-                        .min_size(Vec2::new(86.0, 30.0)),
-                );
-                if cancel.clicked() {
-                    state.outcome = Some(Outcome::Cancelled);
+                if view.kind != Kind::Notice {
+                    let mut cancel_btn = egui::Button::new(RichText::new(texts.cancel).size(15.0))
+                        .min_size(Vec2::new(86.0, 30.0));
+                    if view.kind == Kind::Confirm && !state.confirm_focus_allow {
+                        cancel_btn = cancel_btn.stroke(Stroke::new(2.0, TEXT_PRIMARY));
+                    }
+                    let cancel = ui.add(cancel_btn);
+                    if cancel.clicked() {
+                        state.outcome = Some(Outcome::Cancelled);
+                    }
                 }
                 if summary.snooze_allowed {
                     let mute = ui.add(
@@ -981,7 +1035,7 @@ pub fn run(title: &str, view: View) -> Result<Outcome, String> {
         .or_else(|| (view.kind == Kind::Confirm && view.touch_confirm).then_some(15));
     let activate_window = match view.kind {
         Kind::Pin => true,
-        Kind::Touch => false,
+        Kind::Touch | Kind::Notice => false,
         Kind::Confirm => !view.touch_confirm,
     };
     let options = eframe::NativeOptions {

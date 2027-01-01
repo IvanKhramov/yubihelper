@@ -209,7 +209,7 @@ socket = "~/.yubihelper/agent.sock"
 serial = 12345678                  # optional: restrict to one YubiKey
 serials = [12345678, 87654321]     # optional: allow primary + backup YubiKeys (omit to allow all connected)
 slots = ["9a"]                     # the keys to offer; default: every slot that has a certificate
-certificates = ["~/.ssh/id_piv-cert.pub"] # optional OpenSSH user certificate files
+certificates = ["~/.ssh/id_piv-cert.pub"] # optional extra cert files (`~/.ssh/*-cert.pub` is also auto-discovered)
 pin_cache_ttl = "8h"     # since the PIN was typed: seconds, a span, or "forever" (until exit or `ssh-add -D`); default "8h"; 0: ask every time
 
 [dialog]

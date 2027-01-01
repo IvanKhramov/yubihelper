@@ -1,16 +1,16 @@
 class Yubihelper < Formula
   desc "SSH agent for YubiKey PIV keys with a touch prompt that shows who is asking"
   homepage "https://github.com/IvanKhramov/yubihelper"
-  version "0.7.1"
+  version "0.8.0"
   license "MIT"
 
   on_macos do
-    url "https://github.com/IvanKhramov/yubihelper/releases/download/v0.7.1/yubihelper-universal-macos"
+    url "https://github.com/IvanKhramov/yubihelper/releases/download/v0.8.0/yubihelper-universal-macos"
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/IvanKhramov/yubihelper/releases/download/v0.7.1/yubihelper-x86_64-linux"
+      url "https://github.com/IvanKhramov/yubihelper/releases/download/v0.8.0/yubihelper-x86_64-linux"
     end
   end
 

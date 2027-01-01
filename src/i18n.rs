@@ -95,9 +95,13 @@ pub struct Texts {
     pub title_touch: &'static str,
     pub title_pin: &'static str,
     pub title_confirm: &'static str,
+    pub title_notice: &'static str,
     pub touch_heading: &'static str,
     pub confirm_heading: &'static str,
     pub confirm_touch_heading: &'static str,
+    /// `{ttl}`.
+    pub cert_expiring_soon: &'static str,
+    pub cert_expired_heading: &'static str,
     /// `{secs}`.
     pub touch_timeout: &'static str,
     /// Starts a line that must stand out.
@@ -146,14 +150,17 @@ pub struct Texts {
 
 impl Texts {
     /// All of them, for checks that go over every text.
-    pub fn all(&self) -> [&'static str; 39] {
+    pub fn all(&self) -> [&'static str; 42] {
         [
             self.title_touch,
             self.title_pin,
             self.title_confirm,
+            self.title_notice,
             self.touch_heading,
             self.confirm_heading,
             self.confirm_touch_heading,
+            self.cert_expiring_soon,
+            self.cert_expired_heading,
             self.touch_timeout,
             self.warning,
             self.mark,
@@ -195,9 +202,12 @@ static EN: Texts = Texts {
     title_touch: "YubiKey: touch the key",
     title_pin: "YubiKey: PIN",
     title_confirm: "SSH key: confirm",
+    title_notice: "YubiKey: notice",
     touch_heading: "Touch the key to allow the signature.",
     confirm_heading: "Allow this signature?",
     confirm_touch_heading: "Touch YubiKey or click Allow",
+    cert_expiring_soon: "user certificate expires in {ttl}",
+    cert_expired_heading: "User certificate has expired.",
     touch_timeout: "About {secs} s to touch. After \"Cancel\" the key stays busy until that time runs out.",
     warning: "WARNING",
     mark: "Mark:  ",
@@ -237,9 +247,12 @@ static RU: Texts = Texts {
     title_touch: "YubiKey: коснись ключа",
     title_pin: "YubiKey: PIN",
     title_confirm: "SSH-ключ: подтверждение",
+    title_notice: "YubiKey: предупреждение",
     touch_heading: "Коснись ключа, чтобы разрешить подпись.",
     confirm_heading: "Разрешить подпись?",
     confirm_touch_heading: "Коснись YubiKey или нажми Разрешить",
+    cert_expiring_soon: "сертификат истекает через {ttl}",
+    cert_expired_heading: "Срок действия сертификата истек.",
     touch_timeout: "На касание около {secs} с. После «Отмены» ключ занят, пока это время не выйдет.",
     warning: "ВНИМАНИЕ",
     mark: "Метка: ",
@@ -279,9 +292,12 @@ static FI: Texts = Texts {
     title_touch: "YubiKey: kosketa avainta",
     title_pin: "YubiKey: PIN",
     title_confirm: "SSH-avain: vahvista",
+    title_notice: "YubiKey: ilmoitus",
     touch_heading: "Kosketa avainta salliaksesi allekirjoituksen.",
     confirm_heading: "Sallitaanko allekirjoitus?",
     confirm_touch_heading: "Kosketa YubiKeytä tai paina Salli",
+    cert_expiring_soon: "käyttäjävarmenne vanhenee {ttl} kuluttua",
+    cert_expired_heading: "Käyttäjävarmenne on vanhentunut.",
     touch_timeout: "Kosketukseen on aikaa noin {secs} s. Peruutuksen jälkeen avain on varattu, kunnes aika kuluu umpeen.",
     warning: "VAROITUS",
     mark: "Merkki: ",

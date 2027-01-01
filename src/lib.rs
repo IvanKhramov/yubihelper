@@ -20,6 +20,7 @@ pub mod token;
 #[cfg(windows)]
 pub mod tray;
 pub mod ui;
+pub mod update;
 pub mod upstream;
 
 // Parts of the agent that neither the program nor its tests reach into.

@@ -157,10 +157,10 @@ pub fn report(config: &Config, config_path: Option<&Path>) -> String {
         }
     }
 
-    // User certificates
-    let cert_paths = config.certificates();
+    // User certificates (configured + auto-discovered ~/.ssh/*-cert.pub)
+    let cert_paths = config.all_certificates();
     if cert_paths.is_empty() {
-        let _ = writeln!(out, "[INFO] certificates: none configured");
+        let _ = writeln!(out, "[INFO] certificates: none found");
     } else {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)

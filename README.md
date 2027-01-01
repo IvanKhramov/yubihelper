@@ -27,8 +27,10 @@ a physical touch cannot.
   cryptographically verified server from the signed bytes and `known_hosts`
   (including hashed `known_hosts` resolved via `ssh_config`), the final target
   host (`-> target`) behind `ProxyJump` / `ProxyCommand -W`, Git repository and
-  `fetch`/`push` direction, and OpenSSH user certificate principals + remaining
-  TTL (rejecting expired certs before blinking the key).
+  `fetch`/`push` direction, and OpenSSH user certificates (auto-discovered from
+  `~/.ssh/*-cert.pub` plus explicit `certificates = [...]`) with principals,
+  `< 10m` amber warning, and an expiry notice popup instead of silent
+  `Permission denied`.
 - **Terminal emoji marks (`yubihelper tag`).** `ssh` prints three random emoji
   in your terminal and the matching dialog shows the same three — works locally
   and across WSL2 via `yubihelper bridge`.
@@ -37,11 +39,12 @@ a physical touch cannot.
   `openssh-ssh-agent`, or a local WSL2 `ssh-agent` behind a single
   `SSH_AUTH_SOCK`. `ssh-add` forwards transparently (without decoding private
   keys), and software keys show a confirmation dialog
-  (`confirm = "always" | "forwarded" | "never"`) that you can approve either by
-  clicking **Allow** or simply **touching the YubiKey** (`touch_confirm = true`,
-  without stealing window focus). Optionally dedicate a pinless PIV slot
-  (`touch_confirm_slot = "9e"`) so touch-to-confirm works even before your PIV
-  PIN is cached.
+  (`confirm = "always" | "forwarded" | "never"`) that opens with **Cancel**
+  focused (ignoring `Enter` for 500 ms against accidental keystrokes) and can
+  be approved either by clicking **Allow** (`Tab` + `Enter`) or simply
+  **touching the YubiKey** (`touch_confirm = true`, without stealing window
+  focus). Optionally dedicate a pinless PIV slot (`touch_confirm_slot = "9e"`)
+  so touch-to-confirm works even before your PIV PIN is cached.
 - **Tames noisy IDE / background Git polls.** Silence repetitive background
   `git fetch` / `ls-remote` requests with `[[policy.deny]]` rules or click
   **Mute 15m** in the dialog (`ssh-add -D` clears mutes). Never applies to
@@ -159,6 +162,7 @@ yubihelper status     # live keys, cached PIN TTLs, active snoozes, policy
 yubihelper reload     # hot-reload config.toml (keeps previous config on error)
 yubihelper forget     # drop cached PINs and active snoozes (same as ssh-add -D)
 yubihelper doctor     # full diagnostic check of config, YubiKey, certs, known_hosts
+yubihelper update     # self-update from GitHub Releases with SHA-256 verification
 ```
 
 ## Good to know

@@ -33,7 +33,7 @@ fn view(kind: Kind) -> View {
         title: "yubihelper".to_string(),
         kind,
         body: match kind {
-            Kind::Touch | Kind::Confirm => TOUCH_BODY,
+            Kind::Touch | Kind::Confirm | Kind::Notice => TOUCH_BODY,
             Kind::Pin => PIN_BODY,
         }
         .to_string(),
@@ -201,7 +201,10 @@ fn dialog_renders_next_hop_destination_for_jump_hosts() {
 }
 
 #[test]
-fn confirm_dialog_allows_on_button_and_enter_and_cancels_on_escape() {
+fn confirm_dialog_focuses_cancel_ignores_early_enter_and_requires_tab_to_allow() {
+    use std::time::Duration;
+    use yubihelper::ui::CONFIRM_ENTER_GRACE;
+
     let body = "Allow this signature?\n\
         \n\
         Who:   ssh db.example.com (pid 42)\n\
@@ -216,20 +219,62 @@ fn confirm_dialog_allows_on_button_and_enter_and_cancels_on_escape() {
         touch_confirm: false,
     };
 
+    // Clicking Allow always works immediately.
     let mut harness = sized(make(), [WIDTH, 420.0]);
     harness.run();
     harness.get_by_label("Allow").click();
     harness.run();
     assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
 
+    // Immediate Enter (within 500 ms grace) and Space do nothing.
     let mut harness = sized(make(), [WIDTH, 420.0]);
     harness.run();
     press(&mut harness, Key::Enter);
+    press(&mut harness, Key::Space);
+    assert_eq!(harness.state().outcome, None);
+
+    // After grace, Enter activates the default focus (Cancel).
+    harness.state_mut().opened_at -= CONFIRM_ENTER_GRACE + Duration::from_millis(50);
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+
+    // Tab moves focus to Allow; Enter after grace approves.
+    let mut harness = sized(make(), [WIDTH, 420.0]);
+    harness.run();
+    harness.state_mut().opened_at -= CONFIRM_ENTER_GRACE + Duration::from_millis(50);
+    press(&mut harness, Key::Tab);
+    assert!(harness.state().confirm_focus_allow);
+    press(&mut harness, Key::Enter);
     assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
 
+    // Escape cancels immediately even during the grace window.
     let mut harness = sized(make(), [WIDTH, 420.0]);
     harness.run();
     press(&mut harness, Key::Escape);
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+}
+
+#[test]
+fn notice_dialog_renders_expired_certificate_and_closes_on_ok() {
+    let view = View {
+        title: "YubiKey: notice".to_string(),
+        kind: Kind::Notice,
+        body: "User certificate has expired.\n\
+            \n\
+            Cert:  alice\n\
+            WARNING: /home/alice/.ssh/id_yubikey-cert.pub\n\
+            Key:   YubiKey #12345678 PIV 9a"
+            .to_string(),
+        mark: None,
+        lang: Lang::En,
+        touch_confirm: false,
+    };
+    let size = measure(&view, None);
+    let mut harness = sized(view, size.into());
+    harness.run();
+    harness.get_by_label("User certificate has expired.");
+    harness.get_by_label("OK").click();
+    harness.run();
     assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
 }
 
@@ -368,8 +413,8 @@ fn own_title_bar_has_the_title_and_only_closes() {
             .query_all_by_role(egui::accesskit::Role::Button)
             .count();
         let expected = match kind {
-            // The cross and «Отмена».
-            Kind::Touch => 2,
+            // The cross and «Отмена» (or «OK» on Notice).
+            Kind::Touch | Kind::Notice => 2,
             // And «OK» / «Разрешить».
             Kind::Pin | Kind::Confirm => 3,
         };
@@ -452,6 +497,7 @@ fn window_of_the_measured_size_shows_everything() {
         let text = harness.get_by_label(meta).rect();
         let first_control = match kind {
             Kind::Touch | Kind::Confirm => "Отмена",
+            Kind::Notice => "OK",
             Kind::Pin => "PIN: от 6 до 8 символов",
         };
         let gap = harness.get_by_label(first_control).rect().top() - text.bottom();

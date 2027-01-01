@@ -216,6 +216,17 @@ impl Config {
         self.certificates.iter().map(|p| expand_home(p)).collect()
     }
 
+    /// Configured certificates plus any `*-cert.pub` files found in `~/.ssh`.
+    pub fn all_certificates(&self) -> Vec<PathBuf> {
+        let mut paths = self.certificates();
+        for discovered in discover_ssh_certificates() {
+            if !paths.contains(&discovered) {
+                paths.push(discovered);
+            }
+        }
+        paths
+    }
+
     pub fn upstream_source(&self) -> upstream::Source {
         upstream::Source::parse(&self.upstream.socket, expand_home)
     }
@@ -234,6 +245,26 @@ impl Config {
             self.serial.map(|s| vec![s])
         }
     }
+}
+
+/// Scans `~/.ssh` for OpenSSH certificate files (`*-cert.pub`), sorted by name.
+pub fn discover_ssh_certificates() -> Vec<PathBuf> {
+    let dir = platform::home_dir().join(".ssh");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.ends_with("-cert.pub"))
+                && path.is_file()
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 fn expand_home(path: &Path) -> PathBuf {

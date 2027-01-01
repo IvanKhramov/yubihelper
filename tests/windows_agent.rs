@@ -94,6 +94,8 @@ async fn named_pipe_lists_keys_and_signs() {
             known_hosts: Vec::new(),
             ssh_configs: Vec::new(),
             certificates: Vec::new(),
+            auto_discover_certs: false,
+            notice_dialog: None,
             resolve_with_ssh: false,
             lang: Lang::En,
             upstream: yubihelper::upstream::Upstream::off(),

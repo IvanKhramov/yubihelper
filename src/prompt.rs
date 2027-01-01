@@ -9,6 +9,9 @@ use crate::i18n::{Lang, fill};
 use crate::peer::Process;
 use crate::tags::Mark;
 
+/// Remaining certificate lifetime below which a warning is displayed.
+pub const CERT_WARN_THRESHOLD: Duration = Duration::from_secs(10 * 60);
+
 /// Summary of the OpenSSH user certificate used for a signature, if any.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertDetails {
@@ -388,6 +391,14 @@ fn facts(details: &Details) -> Vec<String> {
             None => String::new(),
         };
         lines.push(format!("Cert:  {principals}{ttl}"));
+        if let Some(rem) = cert.remaining
+            && rem < CERT_WARN_THRESHOLD
+        {
+            lines.push(warning(fill(
+                texts.cert_expiring_soon,
+                &[("ttl", &format_ttl(rem))],
+            )));
+        }
     }
 
     lines.push(format!(
@@ -415,6 +426,45 @@ fn format_ttl(duration: Duration) -> String {
         format!("{mins}m")
     } else {
         format!("{}s", duration.as_secs())
+    }
+}
+
+/// Formats a warning notice when a signature request is refused because its
+/// OpenSSH user certificate has expired.
+pub fn render_expired_cert_sign(details: &Details) -> Text {
+    let texts = details.lang.texts();
+    let mut lines = vec![texts.cert_expired_heading.to_owned(), String::new()];
+    lines.extend(facts(details));
+    Text::new(texts.title_notice, lines, details)
+}
+
+/// Formats a warning notice when an OpenSSH user certificate file matching a
+/// connected YubiKey is already expired.
+pub fn render_expired_cert_file(
+    path: &std::path::Path,
+    principals: &[String],
+    key_comment: &str,
+    lang: Lang,
+) -> Text {
+    let texts = lang.texts();
+    let who = if principals.is_empty() {
+        "<any>".to_owned()
+    } else {
+        untrusted(&principals.join(", "), MAX_NAME_LEN)
+    };
+    let file = untrusted(&path.display().to_string(), MAX_COMMAND_LEN);
+    let lines = [
+        texts.cert_expired_heading.to_owned(),
+        String::new(),
+        format!("Cert:  {who}"),
+        format!("{}: {file}", texts.warning),
+        format!("{}{}", texts.key, untrusted(key_comment, MAX_NAME_LEN)),
+    ];
+    Text {
+        title: texts.title_notice.to_owned(),
+        body: lines.join("\n"),
+        mark: None,
+        lang,
     }
 }
 
@@ -447,6 +497,41 @@ impl Dialog {
     /// Built-in confirmation dialog (`yubihelper dialog confirm`).
     pub fn builtin_confirm() -> Option<Self> {
         Self::new(crate::platform::builtin_dialog("confirm"))
+    }
+
+    /// Built-in non-blocking notice dialog (`yubihelper dialog notice`).
+    pub fn builtin_notice() -> Option<Self> {
+        Self::new(crate::platform::builtin_dialog("notice"))
+    }
+
+    /// Spawns a detached notice dialog that stays on screen until the user
+    /// dismisses it (does not set `kill_on_drop`).
+    pub fn spawn_detached(&self, text: &Text) -> std::io::Result<()> {
+        let (program, args) = self
+            .command
+            .split_first()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no command"))?;
+        let substitute = |arg: &String| {
+            arg.replace("{title}", &text.title)
+                .replace("{text}", &text.body)
+        };
+        let mut command = Command::new(program);
+        command
+            .args(args.iter().map(substitute))
+            .env("YKH_TITLE", &text.title)
+            .env("YKH_TEXT", &text.body)
+            .env("YKH_MARK", text.mark.as_deref().unwrap_or_default())
+            .env("YKH_LANG", text.lang.code())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        command.creation_flags(crate::platform::CREATE_NO_WINDOW);
+        let mut child = command.spawn()?;
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        Ok(())
     }
 
     /// Spawns the dialog with an optional `YKH_TOUCH_CONFIRM=1` flag telling

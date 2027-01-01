@@ -4,7 +4,7 @@
 //! token, shows the touch dialog and then waits for whichever comes first:
 //! the signature, the user dismissing the dialog, or the client hanging up.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -128,6 +128,10 @@ pub struct Settings {
     pub ssh_configs: Vec<PathBuf>,
     /// User certificate files to offer alongside the token's keys.
     pub certificates: Vec<PathBuf>,
+    /// Also auto-discover `~/.ssh/*-cert.pub` files alongside `certificates`.
+    pub auto_discover_certs: bool,
+    /// Optional non-blocking notice dialog (e.g. expired user certificate).
+    pub notice_dialog: Option<Dialog>,
     pub resolve_with_ssh: bool,
     /// The language of the dialogs.
     pub lang: Lang,
@@ -155,6 +159,8 @@ pub struct Agent {
     snoozes: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
     /// Number of background Git requests refused by `[[policy.deny]]` or snooze.
     denied_count: Arc<AtomicU64>,
+    /// Expired certificate files already surfaced to the user, keyed by `(path, mtime_secs)`.
+    notified_expired_certs: Arc<std::sync::Mutex<HashSet<(PathBuf, u64)>>>,
     /// Cancelled when the workstation locks, disconnects, or suspends.
     session_cancel: Arc<std::sync::Mutex<CancellationToken>>,
 }
@@ -229,6 +235,7 @@ impl Agent {
             marks: Arc::default(),
             snoozes: Arc::default(),
             denied_count: Arc::new(AtomicU64::new(0)),
+            notified_expired_certs: Arc::default(),
             session_cancel: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
         })
     }
@@ -841,13 +848,45 @@ impl Agent {
         let keys = self.keys().await?;
         let settings = self.settings();
         let mut identities = Vec::new();
-        if !settings.certificates.is_empty() && !keys.is_empty() {
-            let paths = settings.certificates.clone();
-            let slot_keys = keys.clone();
-            let certs = spawn_blocking(move || load_user_certificates(&paths, &slot_keys))
-                .await
-                .unwrap_or_default();
-            identities.extend(certs);
+        if !keys.is_empty() && (!settings.certificates.is_empty() || settings.auto_discover_certs) {
+            let mut paths = settings.certificates.clone();
+            if settings.auto_discover_certs {
+                for discovered in crate::config::discover_ssh_certificates() {
+                    if !paths.contains(&discovered) {
+                        paths.push(discovered);
+                    }
+                }
+            }
+            if !paths.is_empty() {
+                let slot_keys = keys.clone();
+                let (certs, expired) =
+                    spawn_blocking(move || load_user_certificates(&paths, &slot_keys))
+                        .await
+                        .unwrap_or_default();
+                identities.extend(certs);
+                for exp in expired {
+                    let key = (exp.path.clone(), exp.modified_secs);
+                    let fresh = locked(&self.notified_expired_certs).insert(key);
+                    if fresh {
+                        log::warn!(
+                            "user certificate {} for {} has expired",
+                            exp.path.display(),
+                            exp.key_comment
+                        );
+                        if let Some(notice) = settings.notice_dialog.as_ref() {
+                            let text = prompt::render_expired_cert_file(
+                                &exp.path,
+                                &exp.principals,
+                                &exp.key_comment,
+                                settings.lang,
+                            );
+                            if let Err(e) = notice.spawn_detached(&text) {
+                                log::debug!("expired cert notice dialog failed: {e}");
+                            }
+                        }
+                    }
+                }
+            }
         }
         identities.extend(keys.into_iter().map(|k| Identity {
             credential: PublicCredential::Key(k.key),
@@ -926,6 +965,12 @@ impl Agent {
         // Before the device is reserved: a request that is refused for
         // what it is does not make the key blink.
         if cert_expired {
+            if let Some(notice) = settings.notice_dialog.as_ref() {
+                let notice_text = prompt::render_expired_cert_sign(&details);
+                if let Err(e) = notice.spawn_detached(&notice_text) {
+                    log::debug!("expired cert notice dialog failed: {e}");
+                }
+            }
             return Err(Refusal::Policy("the user certificate has expired"));
         }
         if let Some(reason) = refused(&settings, &details.target) {
@@ -1039,6 +1084,12 @@ impl Agent {
             prompt::summary(&details)
         );
         if cert_expired {
+            if let Some(notice) = settings.notice_dialog.as_ref() {
+                let notice_text = prompt::render_expired_cert_sign(&details);
+                if let Err(e) = notice.spawn_detached(&notice_text) {
+                    log::debug!("expired cert notice dialog failed: {e}");
+                }
+            }
             return Err(Refusal::Policy("the user certificate has expired"));
         }
         if let Some(reason) = refused(&settings, &details.target) {
@@ -1496,13 +1547,25 @@ fn deny_rule_matches(rule: &DenyRule, git: &peer::GitRequest) -> bool {
     true
 }
 
-/// Reads configured OpenSSH user certificate files and returns the currently
-/// valid certificates whose public key lives on the token.
-fn load_user_certificates(paths: &[PathBuf], keys: &[KeyInfo]) -> Vec<Identity> {
+struct ExpiredCert {
+    path: PathBuf,
+    modified_secs: u64,
+    principals: Vec<String>,
+    key_comment: String,
+}
+
+/// Reads configured/discovered OpenSSH user certificate files and returns the
+/// currently valid certificates whose public key lives on the token, plus any
+/// expired certificates matching a token key so the user can be notified once.
+fn load_user_certificates(
+    paths: &[PathBuf],
+    keys: &[KeyInfo],
+) -> (Vec<Identity>, Vec<ExpiredCert>) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let mut out = Vec::new();
+    let mut expired = Vec::new();
     for path in paths {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -1511,6 +1574,11 @@ fn load_user_certificates(paths: &[PathBuf], keys: &[KeyInfo]) -> Vec<Identity> 
                 continue;
             }
         };
+        let modified_secs = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1527,14 +1595,6 @@ fn load_user_certificates(paths: &[PathBuf], keys: &[KeyInfo]) -> Vec<Identity> 
                 log::debug!("certificate {}: not a user certificate", path.display());
                 continue;
             }
-            if !(cert.valid_after() <= now && now < cert.valid_before()) {
-                log::debug!(
-                    "certificate {} ({}): outside validity window",
-                    path.display(),
-                    cert.key_id()
-                );
-                continue;
-            }
             let Some(slot_key) = keys.iter().find(|k| &k.key == cert.public_key()) else {
                 log::debug!(
                     "certificate {} ({}): public key is not on this token",
@@ -1543,6 +1603,22 @@ fn load_user_certificates(paths: &[PathBuf], keys: &[KeyInfo]) -> Vec<Identity> 
                 );
                 continue;
             };
+            if !(cert.valid_after() <= now && now < cert.valid_before()) {
+                log::debug!(
+                    "certificate {} ({}): outside validity window",
+                    path.display(),
+                    cert.key_id()
+                );
+                if now >= cert.valid_before() {
+                    expired.push(ExpiredCert {
+                        path: path.clone(),
+                        modified_secs,
+                        principals: cert.valid_principals().to_vec(),
+                        key_comment: slot_key.comment.clone(),
+                    });
+                }
+                continue;
+            }
             let comment = if !cert.comment().is_empty() {
                 cert.comment().to_owned()
             } else if !cert.key_id().is_empty() {
@@ -1556,7 +1632,7 @@ fn load_user_certificates(paths: &[PathBuf], keys: &[KeyInfo]) -> Vec<Identity> 
             });
         }
     }
-    out
+    (out, expired)
 }
 
 /// Who may talk to the agent: its own user and root, as with `ssh-agent`.
@@ -2737,6 +2813,8 @@ mod tests {
                 known_hosts: Vec::new(),
                 ssh_configs: Vec::new(),
                 certificates: Vec::new(),
+                auto_discover_certs: false,
+                notice_dialog: None,
                 resolve_with_ssh: false,
                 lang: Lang::En,
                 upstream: Upstream::off(),
@@ -2850,6 +2928,8 @@ mod tests {
                 known_hosts: Vec::new(),
                 ssh_configs: Vec::new(),
                 certificates: Vec::new(),
+                auto_discover_certs: false,
+                notice_dialog: None,
                 resolve_with_ssh: false,
                 lang: Lang::En,
                 upstream: Upstream::off(),
